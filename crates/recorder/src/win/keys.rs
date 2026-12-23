@@ -2,7 +2,7 @@
 //! печатают и работают в игре. Сверяем по месту на клавиатуре, поэтому NumLock не мешает.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -84,12 +84,16 @@ struct Button {
 
 pub type Action = Box<dyn Fn() + Send + Sync>;
 
-static BUTTONS: OnceLock<Vec<Button>> = OnceLock::new();
+static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
 
-/// Зовёт действие на каждое нажатие его клавиши. Удержание считается одним.
-pub fn listen(keys: Vec<(Key, Action)>) -> Result<(), String> {
+/// Меняет клавиши на ходу. Зовёт действие на каждое нажатие, удержание считается одним.
+pub fn set(keys: Vec<(Key, Action)>) {
     let buttons = keys.into_iter().map(|(key, pressed)| Button { key, down: AtomicBool::new(false), pressed }).collect();
-    BUTTONS.set(buttons).map_err(|_| "клавиши уже слушаются")?;
+    *BUTTONS.lock().unwrap_or_else(|e| e.into_inner()) = buttons;
+}
+
+/// Начинает слушать клавиатуру.
+pub fn listen() -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let ready = open_window().map_err(|e| e.message());
@@ -148,7 +152,8 @@ fn on_input(handle: HRAWINPUT) {
     let flags = keyboard.Flags as u32;
     let place = (keyboard.MakeCode, flags & RI_KEY_E0 != 0);
     let down = flags & RI_KEY_BREAK == 0;
-    for button in BUTTONS.get().into_iter().flatten().filter(|b| (b.key.scan, b.key.extended) == place) {
+    let buttons = BUTTONS.lock().unwrap_or_else(|e| e.into_inner());
+    for button in buttons.iter().filter(|b| (b.key.scan, b.key.extended) == place) {
         let was_down = button.down.swap(down, Ordering::Relaxed);
         if down && !was_down && button.key.held_modifiers() {
             (button.pressed)();

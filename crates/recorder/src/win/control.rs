@@ -6,14 +6,28 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE, INFINITE,
 };
 
+/// Команды самой записи.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Save,
     Mark,
+    /// Перечитать настройки.
+    Reload,
     Stop,
 }
 
-const COMMANDS: [(&str, Command); 3] = [("save", Command::Save), ("mark", Command::Mark), ("stop", Command::Stop)];
+pub const RECORD: [(&str, Command); 4] =
+    [("save", Command::Save), ("mark", Command::Mark), ("reload", Command::Reload), ("stop", Command::Stop)];
+
+/// Команды сторожа: он работает и тогда, когда запись на паузе.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watch {
+    Pause,
+    Resume,
+    Quit,
+}
+
+pub const GUARD: [(&str, Watch); 3] = [("pause", Watch::Pause), ("resume", Watch::Resume), ("quit", Watch::Quit)];
 
 fn event_name(command: &str) -> HSTRING {
     HSTRING::from(format!(r"Local\klipin-{command}"))
@@ -33,8 +47,11 @@ struct Events(Vec<HANDLE>);
 // Номера событий можно ждать из любого потока.
 unsafe impl Send for Events {}
 
-pub fn listen(on_command: impl Fn(Command) -> bool + Send + 'static) -> Result<()> {
-    let events = COMMANDS
+pub fn listen<T: Copy + Send + Sync + 'static>(
+    commands: &'static [(&'static str, T)],
+    on_command: impl Fn(T) -> bool + Send + 'static,
+) -> Result<()> {
+    let events = commands
         .iter()
         .map(|(name, _)| unsafe { CreateEventW(None, false, false, &event_name(name)) })
         .collect::<Result<Vec<_>>>()?;
@@ -43,7 +60,7 @@ pub fn listen(on_command: impl Fn(Command) -> bool + Send + 'static) -> Result<(
         let events = events;
         loop {
             let fired = unsafe { WaitForMultipleObjects(&events.0, false, INFINITE) };
-            let Some((_, command)) = COMMANDS.get(fired.0.wrapping_sub(WAIT_OBJECT_0.0) as usize) else { return };
+            let Some((_, command)) = commands.get(fired.0.wrapping_sub(WAIT_OBJECT_0.0) as usize) else { return };
             if !on_command(*command) {
                 return;
             }

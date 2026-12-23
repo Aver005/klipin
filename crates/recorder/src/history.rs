@@ -110,6 +110,11 @@ impl History {
         }
     }
 
+    /// Новая папка для временного файла. Начатый файл остаётся, где был.
+    pub fn set_spool(&mut self, folder: PathBuf) {
+        self.limits.spool = folder;
+    }
+
     /// Диск не принял удержанное. Отдаёт ошибку один раз.
     pub fn take_trouble(&mut self) -> Option<io::Error> {
         self.trouble.take()

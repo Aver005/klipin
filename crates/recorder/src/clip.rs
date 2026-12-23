@@ -16,25 +16,47 @@ pub struct AudioFormat {
     pub bytes_per_second: u32,
 }
 
-/// Папка и имя по образцу ShadowPlay: `Counter-Strike 2\Counter-Strike 2 2026.12.24 - 01.22.33.mp4`.
-pub fn path_for(folder: &Path, game: &str, time: &str, part: Option<usize>) -> PathBuf {
-    let game = safe_name(game);
-    let part = part.map(|n| format!(" ({n})")).unwrap_or_default();
-    folder.join(&game).join(format!("{game} {time}{part}.mp4"))
+/// Имя по образцу ShadowPlay: `Counter-Strike 2 2026.12.24 - 01.22.33`.
+pub const USUAL_NAME: &str = "{игра} {дата} - {время}";
+/// Имя, от которого после чистки ничего не осталось.
+const NAMELESS: &str = "Desktop";
+
+/// Как назвать клип и куда положить.
+#[derive(Clone, Debug)]
+pub struct Naming {
+    pub folder: PathBuf,
+    pub split_by_game: bool,
+    pub template: String,
 }
 
-/// То же имя, но не занятое: второе нажатие в ту же секунду не затрёт первый клип.
-pub fn free_path(folder: &Path, game: &str, time: &str, part: Option<usize>) -> PathBuf {
-    let wanted = path_for(folder, game, time, part);
-    let numbered = (part.unwrap_or(1) + 1..).map(|n| path_for(folder, game, time, Some(n)));
-    std::iter::once(wanted).chain(numbered).find(|path| !path.exists()).unwrap_or_default()
+/// Дата `2026.12.24` и время `01.22.33`.
+#[derive(Clone, Debug)]
+pub struct Moment {
+    pub date: String,
+    pub time: String,
+}
+
+impl Naming {
+    pub fn path(&self, game: &str, at: &Moment, part: Option<usize>) -> PathBuf {
+        let folder = if self.split_by_game { self.folder.join(safe_name(game)) } else { self.folder.clone() };
+        let name = self.template.replace("{игра}", game).replace("{дата}", &at.date).replace("{время}", &at.time);
+        let part = part.map(|n| format!(" ({n})")).unwrap_or_default();
+        folder.join(format!("{}{part}.mp4", safe_name(&name)))
+    }
+
+    /// То же имя, но не занятое: второй клип не затрёт первый, даже если в имени нет времени.
+    pub fn free_path(&self, game: &str, at: &Moment, part: Option<usize>) -> PathBuf {
+        let wanted = self.path(game, at, part);
+        let numbered = (part.unwrap_or(1) + 1..).map(|n| self.path(game, at, Some(n)));
+        std::iter::once(wanted).chain(numbered).find(|path| !path.exists()).unwrap_or_default()
+    }
 }
 
 fn safe_name(name: &str) -> String {
-    let kept: String = name.chars().filter(|c| !c.is_control() && !r#"<>:"/\|?*®™©"#.contains(*c)).take(80).collect();
+    let kept: String = name.chars().filter(|c| !c.is_control() && !r#"<>:"/\|?*®™©"#.contains(*c)).take(120).collect();
     let trimmed = kept.trim().trim_end_matches('.').trim_end();
     if trimmed.is_empty() {
-        "Desktop".into()
+        NAMELESS.into()
     } else {
         trimmed.into()
     }
@@ -103,29 +125,40 @@ fn specs(clip: &Clip, audio: &[AudioFormat]) -> io::Result<Vec<TrackSpec>> {
 mod tests {
     use super::*;
 
+    fn naming(folder: &Path, split_by_game: bool, template: &str) -> Naming {
+        Naming { folder: folder.into(), split_by_game, template: template.into() }
+    }
+
+    fn moment() -> Moment {
+        Moment { date: "2026.12.24".into(), time: "01.22.33".into() }
+    }
+
     #[test]
     fn names_are_safe_for_windows() {
-        let path = path_for(Path::new("E:/Videos"), "Tom: \"The\" Game™?", "2026.12.24 - 01.22.33", None);
+        let path = naming(Path::new("E:/Videos"), true, USUAL_NAME).path("Tom: \"The\" Game™?", &moment(), None);
         assert_eq!(path, Path::new("E:/Videos/Tom The Game/Tom The Game 2026.12.24 - 01.22.33.mp4"));
         assert_eq!(safe_name(" .. "), "Desktop");
         assert_eq!(safe_name("Игра."), "Игра");
     }
 
     #[test]
-    fn a_taken_name_is_not_overwritten() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = free_path(dir.path(), "A", "t", None);
-        fs::create_dir_all(first.parent().unwrap()).unwrap();
-        fs::write(&first, "1").unwrap();
-        let second = free_path(dir.path(), "A", "t", None);
-        assert!(second.ends_with("A/A t (2).mp4"));
-        fs::write(&second, "2").unwrap();
-        assert!(free_path(dir.path(), "A", "t", Some(2)).ends_with("A/A t (3).mp4"));
+    fn the_name_follows_the_template() {
+        let together = naming(Path::new("x"), false, "{дата}_{время} ({игра})");
+        assert_eq!(together.path("CS2", &moment(), None), Path::new("x/2026.12.24_01.22.33 (CS2).mp4"));
+        // Косая черта в имени не должна увести клип в другую папку.
+        assert_eq!(naming(Path::new("x"), false, "../{игра}/a").path("CS2", &moment(), None), Path::new("x/..CS2a.mp4"));
     }
 
     #[test]
-    fn parts_get_numbers() {
-        let path = path_for(Path::new("x"), "A", "t", Some(2));
-        assert!(path.ends_with("A/A t (2).mp4"));
+    fn a_taken_name_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let naming = naming(dir.path(), true, "клип");
+        let first = naming.free_path("A", &moment(), None);
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::write(&first, "1").unwrap();
+        let second = naming.free_path("A", &moment(), None);
+        assert!(second.ends_with("A/клип (2).mp4"));
+        fs::write(&second, "2").unwrap();
+        assert!(naming.free_path("A", &moment(), Some(2)).ends_with("A/клип (3).mp4"));
     }
 }

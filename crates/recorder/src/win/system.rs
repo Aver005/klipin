@@ -35,6 +35,10 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     check(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(line.as_ptr().cast()), bytes) })
 }
 
+pub fn has_autostart() -> bool {
+    read_text(RUN, NAME, RRF_RT_REG_SZ).is_some()
+}
+
 /// Куда складывал клипы ShadowPlay: при первом запуске продолжаем там же.
 pub fn shadowplay_folder() -> Option<String> {
     read_text(SHADOWPLAY, w!("DefaultPathW"), RRF_RT_REG_BINARY)
@@ -42,6 +46,13 @@ pub fn shadowplay_folder() -> Option<String> {
 
 pub fn steam_folder() -> Option<String> {
     read_text(w!(r"Software\Valve\Steam"), w!("SteamPath"), RRF_RT_REG_SZ)
+}
+
+/// Показывает папку в Проводнике. Нет её — создаёт: до первого клипа папка может не существовать.
+pub fn open_folder(folder: &Path) -> Result<(), String> {
+    let text = |e: std::io::Error| format!("{}: {e}", folder.display());
+    std::fs::create_dir_all(folder).map_err(text)?;
+    std::process::Command::new("explorer").arg(folder).spawn().map(drop).map_err(text)
 }
 
 /// Убирает файл в корзину: удалённое по ошибке можно вернуть.
@@ -54,7 +65,7 @@ pub fn recycle(path: &Path) -> Result<(), String> {
         ..Default::default()
     };
     match unsafe { SHFileOperationW(&mut operation) } {
-        0 => Ok(()),
+        0 if !operation.fAnyOperationsAborted.as_bool() => Ok(()),
         code => Err(format!("корзина не приняла, код {code}")),
     }
 }

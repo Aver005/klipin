@@ -47,6 +47,11 @@ impl Alerts {
         }
     }
 
+    /// Самая старая из нынешних поломок.
+    pub fn first(&self) -> Option<&str> {
+        self.active.first().map(|a| a.text.as_str())
+    }
+
     pub fn is_active(&self, trouble: Trouble) -> bool {
         self.active.iter().any(|a| a.trouble == trouble)
     }

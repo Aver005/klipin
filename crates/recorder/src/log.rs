@@ -23,7 +23,8 @@ pub fn open(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn write(text: &str) {
-    let line = format!("{} {text}\n", crate::win::clock::local_time("-", " ", ":"));
+    let (date, time) = crate::win::clock::local_time("-", ":");
+    let line = format!("{date} {time} {text}\n");
     match FILE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         Some(file) => {
             let _ = file.write_all(line.as_bytes());

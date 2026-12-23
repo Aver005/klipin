@@ -70,6 +70,11 @@ impl Scene {
         self.last_game().is_some_and(|g| clock::now() - g.last_seen < LINGER)
     }
 
+    /// Игра, которая сейчас на переднем плане.
+    pub fn current(&self) -> Option<String> {
+        self.game_since(clock::now() - 2 * SECOND)
+    }
+
     /// Игра, которая была на экране не раньше `from`.
     pub fn game_since(&self, from: i64) -> Option<String> {
         self.last_game().filter(|g| g.last_seen >= from).map(|g| g.title)

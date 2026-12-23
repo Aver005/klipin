@@ -6,13 +6,18 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clip;
 use crate::log;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    /// Куда складывать клипы, внутри будет папка на каждую игру.
+    /// Куда складывать клипы.
     pub folder: PathBuf,
+    /// Папка на каждую игру или всё вместе.
+    pub split_by_game: bool,
+    /// Имя клипа, `{игра}`, `{дата}` и `{время}` подставляются.
+    pub name_template: String,
     /// Обычный клип.
     pub clip_seconds: u32,
     /// До такой длины его раздвигают убийства. Ручные метки предела не знают.
@@ -21,6 +26,8 @@ pub struct Settings {
     pub lead_seconds: u32,
     pub memory_seconds: u32,
     pub max_memory_mb: u32,
+    /// Громкость сигналов, 0–100. Сигнал о поломке слышен всегда.
+    pub sound_volume: u8,
     pub save_key: String,
     pub mark_key: String,
     /// Через столько минут метка без сохранения уходит в черновики.
@@ -67,11 +74,14 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             folder: std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Videos"),
+            split_by_game: true,
+            name_template: clip::USUAL_NAME.into(),
             clip_seconds: 45,
             longest_clip_seconds: 90,
             lead_seconds: 12,
             memory_seconds: 300,
             max_memory_mb: 3000,
+            sound_volume: 50,
             save_key: "Numpad5".into(),
             mark_key: "Numpad4".into(),
             forget_minutes: 30,
@@ -110,7 +120,7 @@ impl Settings {
         settings
     }
 
-    fn save(&self, path: &Path) -> io::Result<()> {
+    pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
@@ -119,8 +129,23 @@ impl Settings {
         fs::rename(draft, path)
     }
 
+    /// Эти настройки меняются только с перезапуском записи: память при этом забывается.
+    pub fn needs_restart(&self, new: &Settings) -> bool {
+        let core = |s: &Settings| {
+            (
+                (s.screen, s.driver_capture, s.game_fps, s.quality, s.memory_seconds, s.max_memory_mb),
+                (s.voice_app.clone(), s.games.clone(), s.not_games.clone(), s.cs2_kills),
+            )
+        };
+        core(self) != core(new)
+    }
+
     /// Опечатка в файле не должна оставить без записи.
-    fn sane(mut self) -> Self {
+    pub fn sane(mut self) -> Self {
+        if self.name_template.trim().is_empty() {
+            self.name_template = clip::USUAL_NAME.into();
+        }
+        self.sound_volume = self.sound_volume.min(100);
         self.game_fps = self.game_fps.clamp(24, 240);
         self.desktop_fps = self.desktop_fps.clamp(5, self.game_fps);
         self.quality = self.quality.clamp(15, 40);
@@ -156,6 +181,14 @@ mod tests {
         fs::write(&path, "{ не json").unwrap();
         assert_eq!(Settings::load(&path, Settings::default), Settings::default());
         assert!(path.with_extension("broken").exists());
+    }
+
+    #[test]
+    fn only_the_core_needs_a_restart() {
+        let old = Settings::default();
+        let folder = Settings { folder: "D:/Клипы".into(), clip_seconds: 60, save_key: "F8".into(), ..old.clone() };
+        assert!(!old.needs_restart(&folder));
+        assert!(old.needs_restart(&Settings { quality: 20, ..old.clone() }));
     }
 
     #[test]

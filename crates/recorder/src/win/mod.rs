@@ -18,5 +18,7 @@ pub mod processes;
 pub mod scene;
 pub mod screens;
 pub mod sounds;
+pub mod status;
 pub mod system;
+pub mod tray;
 pub mod video;
