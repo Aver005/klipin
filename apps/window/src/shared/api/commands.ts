@@ -1,0 +1,67 @@
+import { invoke } from "@tauri-apps/api/core";
+
+/** Файл настроек целиком. Имена и смысл полей заданы в crates/recorder/src/settings.rs. */
+export interface Settings {
+  folder: string;
+  splitByGame: boolean;
+  nameTemplate: string;
+  clipSeconds: number;
+  longestClipSeconds: number;
+  leadSeconds: number;
+  memorySeconds: number;
+  maxMemoryMb: number;
+  soundVolume: number;
+  saveKey: string;
+  markKey: string;
+  forgetMinutes: number;
+  draftDays: number;
+  cs2Kills: boolean;
+  draftKills: number;
+  gameFps: number;
+  desktopFps: number;
+  quality: number;
+  /** Номер монитора. `null` — главный. */
+  screen: number | null;
+  driverCapture: boolean;
+  voiceApp: string;
+  games: string[];
+  notGames: string[];
+}
+
+export interface Screen {
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+export interface View {
+  settings: Settings;
+  autostart: boolean;
+  screens: Screen[];
+}
+
+export interface Status {
+  width: number;
+  height: number;
+  fps: number;
+  source: string;
+  game: string | null;
+  heldSeconds: number;
+  memoryMb: number;
+  marked: boolean;
+  trouble: string | null;
+}
+
+export type Place = "clips" | "drafts" | "log";
+
+export const commands = {
+  view: () => invoke<View>("view"),
+  save: (settings: Settings) => invoke<Settings>("save", { settings }),
+  /** `null` — запись не идёт. */
+  status: () => invoke<Status | null>("status"),
+  example: (settings: Settings) => invoke<string>("example", { settings }),
+  chooseFolder: () => invoke<string | null>("choose_folder"),
+  openPlace: (place: Place) => invoke<void>("open_place", { place }),
+  setAutostart: (on: boolean) => invoke<void>("set_autostart", { on }),
+  turnOn: () => invoke<void>("turn_on"),
+};

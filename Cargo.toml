@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "apps/window/src-tauri"]
 
 [profile.release]
-lto = true
+lto = "thin"
+strip = true
 codegen-units = 1

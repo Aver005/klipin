@@ -32,6 +32,11 @@ impl Screen {
     }
 }
 
+/// Размеры мониторов по номерам и главный ли это.
+pub fn list() -> Vec<((u32, u32), bool)> {
+    monitors().into_iter().map(|m| (m.size, m.primary)).collect()
+}
+
 struct Monitor {
     handle: isize,
     size: (u32, u32),

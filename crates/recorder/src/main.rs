@@ -24,8 +24,10 @@ fn main() -> ExitCode {
         ["stop"] if control::send("quit") || control::send("stop") => Ok(()),
         ["save"] | ["mark"] | ["reload"] | ["pause"] | ["resume"] if control::send(words[0]) => Ok(()),
         ["save"] | ["mark"] | ["reload"] | ["pause"] | ["resume"] | ["stop"] => Err("Клипин не запущен".into()),
-        ["autostart", "on"] => system::set_autostart(true),
-        ["autostart", "off"] => system::set_autostart(false),
+        ["autostart", "on"] => {
+            std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| system::set_autostart(Some(&exe)))
+        }
+        ["autostart", "off"] => system::set_autostart(None),
         ["cs2", "off"] => gsi::remove_config(),
         _ => Err(format!("не знаю команду «{}». {COMMANDS}", words.join(" "))),
     };

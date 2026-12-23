@@ -149,6 +149,8 @@ const SLOT_RELEASE: usize = 3;
 
 /// Код «режим экрана сменился»: сеанс уже мёртв, ждать нечего.
 const INVALIDATED: i32 = -3;
+/// Код «на экране защищённое содержимое».
+const PROTECTED: i32 = -4;
 /// `MAKEFOURCC('N', 'V', '1', '2')`.
 const D3DFMT_NV12: D3DFORMAT = D3DFORMAT(u32::from_le_bytes(*b"NV12"));
 
@@ -157,7 +159,7 @@ fn describe(code: i32) -> String {
         -1 => "общая ошибка",
         -2 => "неверный параметр",
         INVALIDATED => "режим экрана сменился",
-        -4 => "на экране защищённое содержимое",
+        PROTECTED => "на экране защищённое содержимое",
         -5 => "отказ драйвера",
         -7 => "не поддерживается",
         -9 => "драйвер не подходит",
@@ -366,7 +368,10 @@ impl Grabber for DriverGrabber {
             Ok(info) => info,
             Err(code) => {
                 self.failures += 1;
-                return if code == INVALIDATED || self.failures > 10 { Grab::Lost(describe(code)) } else { Grab::Skip };
+                // Защищённое видео мелькает на долю секунды: из-за него не рвём отрезок сразу.
+                let patience = if code == PROTECTED { 60 } else { 10 };
+                let lost = code == INVALIDATED || self.failures > patience;
+                return if lost { Grab::Lost(describe(code)) } else { Grab::Skip };
             }
         };
         self.failures = 0;

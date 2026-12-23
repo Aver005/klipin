@@ -5,3 +5,6 @@ target/
 # Записи и замеры
 *.mp4
 /probe/
+node_modules/
+dist/
+gen/schemas/

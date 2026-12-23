@@ -28,6 +28,40 @@ pub struct Key {
 /// Цифры на Numpad по месту на клавиатуре, от нуля до девяти.
 const NUMPAD: [u16; 10] = [0x52, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49];
 
+/// Остальные клавиши: имя, место и пометка «дополнительная». Имена как в браузере.
+const NAMED: [(&str, u16, bool); 30] = [
+    ("insert", 0x52, true),
+    ("delete", 0x53, true),
+    ("home", 0x47, true),
+    ("end", 0x4f, true),
+    ("pageup", 0x49, true),
+    ("pagedown", 0x51, true),
+    ("arrowup", 0x48, true),
+    ("arrowdown", 0x50, true),
+    ("arrowleft", 0x4b, true),
+    ("arrowright", 0x4d, true),
+    ("numpadadd", 0x4e, false),
+    ("numpadsubtract", 0x4a, false),
+    ("numpadmultiply", 0x37, false),
+    ("numpaddivide", 0x35, true),
+    ("numpaddecimal", 0x53, false),
+    ("numpadenter", 0x1c, true),
+    ("backquote", 0x29, false),
+    ("minus", 0x0c, false),
+    ("equal", 0x0d, false),
+    ("bracketleft", 0x1a, false),
+    ("bracketright", 0x1b, false),
+    ("backslash", 0x2b, false),
+    ("semicolon", 0x27, false),
+    ("quote", 0x28, false),
+    ("comma", 0x33, false),
+    ("period", 0x34, false),
+    ("slash", 0x35, false),
+    ("space", 0x39, false),
+    ("scrolllock", 0x46, false),
+    ("capslock", 0x3a, false),
+];
+
 impl Key {
     /// `Numpad5`, `F8`, `Ctrl+Shift+S`.
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -51,20 +85,11 @@ impl Key {
 }
 
 fn place_of(key: &str) -> Option<(u16, bool)> {
-    if let Some(digit) = key.strip_prefix("numpad") {
-        return NUMPAD.get(digit.parse::<usize>().ok()?).map(|&scan| (scan, false));
+    if let Some(digit) = key.strip_prefix("numpad").and_then(|digit| digit.parse::<usize>().ok()) {
+        return NUMPAD.get(digit).map(|&scan| (scan, false));
     }
-    // Те же места, что на Numpad, но с пометкой «дополнительная».
-    let above_arrows = match key {
-        "insert" => Some(0x52),
-        "end" => Some(0x4f),
-        "pagedown" => Some(0x51),
-        "home" => Some(0x47),
-        "pageup" => Some(0x49),
-        _ => None,
-    };
-    if let Some(scan) = above_arrows {
-        return Some((scan, true));
+    if let Some(&(_, scan, extended)) = NAMED.iter().find(|(name, ..)| *name == key) {
+        return Some((scan, extended));
     }
     let mut letters = key.chars();
     let virtual_key = match (letters.next()?, letters.as_str()) {
@@ -171,6 +196,7 @@ mod tests {
         assert_eq!((numpad.scan, numpad.extended), (0x4c, false));
         assert_eq!(Key::parse("F8").unwrap().scan, 0x42);
         assert!(Key::parse("Insert").unwrap().extended);
+        assert_eq!(Key::parse("NumpadAdd").unwrap().scan, 0x4e);
         assert_eq!(Key::parse("Ctrl + Shift + s").unwrap().modifiers, [VK_CONTROL, VK_SHIFT]);
     }
 

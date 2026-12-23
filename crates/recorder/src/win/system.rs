@@ -24,12 +24,12 @@ fn check(status: WIN32_ERROR) -> Result<(), String> {
     status.ok().map_err(|e| e.message())
 }
 
-pub fn set_autostart(on: bool) -> Result<(), String> {
-    if !on {
+/// Запускать `exe` вместе с Windows. `None` — больше не запускать.
+pub fn set_autostart(exe: Option<&Path>) -> Result<(), String> {
+    let Some(exe) = exe else {
         let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) };
         return if status == ERROR_FILE_NOT_FOUND { Ok(()) } else { check(status) };
-    }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    };
     let line = HSTRING::from(format!("\"{}\"", exe.display()));
     let bytes = (line.len() as u32 + 1) * 2;
     check(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(line.as_ptr().cast()), bytes) })

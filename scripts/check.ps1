@@ -2,6 +2,7 @@
 # Настоящие настройки и клипы не трогает. Нужны ffmpeg и ffplay, вместо Discord звучит ffplay.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
+$klipin = Join-Path $root 'target\release\klipin.exe'
 $base = Join-Path $env:TEMP 'klipin-check'
 $failed = 0
 
@@ -15,7 +16,7 @@ function Assert($ok, $text) {
   if ($ok) { Write-Host "  ok    $text" } else { Write-Host "  СБОЙ  $text"; $script:failed++ }
 }
 
-# F23 и F24 нет на клавиатуре, поэтому нажатие никому не помешает.
+# F22, F23 и F24 нет на клавиатуре, поэтому нажатие никому не помешает.
 function Send-SaveKey { Send-Key 0x87 0x76 }
 function Send-MarkKey { Send-Key 0x86 0x6E }
 function Send-Key($key, $scan) {
@@ -32,14 +33,23 @@ function Start-Klipin($name, $options) {
   foreach ($key in $options.Keys) { $settings[$key] = $options[$key] }
   $settings | ConvertTo-Json | Set-Content "$folder\settings.json"
   $env:KLIPIN_HOME = $folder
-  $process = Start-Process (Join-Path $root 'target\release\klipin.exe') -PassThru
+  $process = Start-Process $klipin -PassThru
   [void]$process.Handle
   [pscustomobject]@{ Folder = $folder; Process = $process }
 }
 
 function Stop-Klipin($run) {
-  & (Join-Path $root 'target\release\klipin.exe') stop
+  & $klipin stop
   if (-not $run.Process.WaitForExit(5000)) { $run.Process.Kill($true) }
+}
+
+# Меняет настройки так же, как окно: файл и сигнал.
+function Set-Options($run, $options) {
+  $path = "$($run.Folder)\settings.json"
+  $settings = Get-Content $path -Raw | ConvertFrom-Json -AsHashtable
+  foreach ($key in $options.Keys) { $settings[$key] = $options[$key] }
+  $settings | ConvertTo-Json | Set-Content $path
+  & $klipin reload
 }
 
 function Get-RecordId { (Get-CimInstance Win32_Process -Filter "Name='klipin.exe'" | Where-Object CommandLine -match 'record').ProcessId }
@@ -116,6 +126,35 @@ try {
   Stop-Klipin $run
   Assert ((Get-Clips $run).Count -eq 2) 'остановка сразу после клавиши не съела клип'
   Get-Content "$($run.Folder)\klipin.log" | ForEach-Object { "        $_" }
+  Write-Host 'Настройки на ходу и пауза'
+  $run = Start-Klipin 'settings' @{}
+  Start-Sleep 5
+  $record = Get-RecordId
+  Set-Options $run @{ folder = "$($run.Folder)\clips\новая"; splitByGame = $false; nameTemplate = 'клип {дата}'; saveKey = 'F22' }
+  Start-Sleep 1
+  Send-Key 0x85 0x6D
+  Start-Sleep 2
+  Send-Key 0x85 0x6D
+  Start-Sleep 2
+  $names = (Get-ChildItem "$($run.Folder)\clips\новая" -Filter *.mp4).Name -join ', '
+  Assert ($names -match '^клип [\d.]+ \(2\)\.mp4, клип [\d.]+\.mp4$') "новые папка, имя и клавиша без перезапуска ($names)"
+  Assert ((Get-RecordId) -eq $record) 'запись при этом не прервалась'
+  Set-Options $run @{ quality = 27 }
+  Start-Sleep 3
+  $restarted = Get-RecordId
+  Assert ($restarted -and $restarted -ne $record) 'новое качество начало запись заново'
+  & $klipin pause
+  Start-Sleep 3
+  Assert (-not (Get-RecordId) -and -not $run.Process.HasExited) 'на паузе запись стоит, сторож жив'
+  & $klipin resume
+  Start-Sleep 3
+  Assert ([bool](Get-RecordId)) 'после паузы запись идёт'
+  & $klipin pause
+  Start-Sleep 2
+  Stop-Klipin $run
+  Assert (-not (Get-Process klipin -ErrorAction SilentlyContinue)) 'остановился и с паузы'
+  Get-Content "$($run.Folder)\klipin.log" | ForEach-Object { "        $_" }
+
   Write-Host 'Метки и убийства'
   $run = Start-Klipin 'marks' @{ clipSeconds = 5; longestClipSeconds = 12; memorySeconds = 22; cs2Kills = $true }
   Start-Sleep 4
@@ -148,7 +187,7 @@ try {
   Get-Content "$($run.Folder)\klipin.log" | ForEach-Object { "        $_" }
 } finally {
   # Проверка кладёт в CS2 файл со своим ключом. Установленный Клипин при запуске положит свой.
-  Start-Process (Join-Path $root 'target\release\klipin.exe') -ArgumentList 'cs2', 'off' -Wait
+  Start-Process $klipin -ArgumentList 'cs2', 'off' -Wait
   Remove-Item Env:KLIPIN_HOME -ErrorAction SilentlyContinue
   if ($tone -and -not $tone.HasExited) { $tone.Kill() }
   Get-Process klipin -ErrorAction SilentlyContinue | Stop-Process -Force

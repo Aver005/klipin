@@ -1,0 +1,20 @@
+{
+  "name": "klipin",
+  "private": true,
+  "type": "module",
+  "workspaces": ["apps/window"],
+  "scripts": {
+    "dev": "bun run --cwd apps/window tauri dev",
+    "build": "cargo build --release -p klipin-recorder && bun run --cwd apps/window tauri build --no-bundle",
+    "typecheck": "bun run --cwd apps/window typecheck",
+    "lint": "oxlint apps && cargo clippy --release --all-targets -- -D warnings",
+    "format": "oxfmt apps && cargo fmt",
+    "format:check": "oxfmt --check apps && cargo fmt --check",
+    "test": "cargo test --release"
+  },
+  "devDependencies": {
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0",
+    "typescript": "^7.1.2"
+  }
+}

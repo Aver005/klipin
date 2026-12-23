@@ -1,0 +1,16 @@
+/* Палитра «Янтарь», общая с Pikin. */
+@theme {
+  --font-sans: "Geist Variable", sans-serif;
+
+  --color-ground: oklch(0.16 0.012 300);
+  --color-side: oklch(0.19 0.013 300);
+  --color-raised: oklch(0.25 0.016 300);
+  --color-ink: oklch(0.95 0.008 300);
+  --color-dim: oklch(0.7 0.015 300);
+  --color-amber: oklch(0.78 0.145 72);
+  --color-on-amber: oklch(0.19 0.04 72);
+  --color-done: oklch(0.76 0.14 150);
+  --color-trouble: oklch(0.7 0.17 28);
+
+  --ease-out-quick: cubic-bezier(0.2, 0.8, 0.3, 1);
+}
