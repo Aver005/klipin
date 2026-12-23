@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use klipin_recorder::log;
 use klipin_recorder::settings::Settings;
-use klipin_recorder::win::{control, dpi, engine, guard, system};
+use klipin_recorder::win::{control, dpi, engine, gsi, guard, system};
 use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX};
 
 fn main() -> ExitCode {
@@ -18,11 +18,12 @@ fn main() -> ExitCode {
     let result = match words.as_slice() {
         [] => start(),
         ["record"] => record(home),
-        ["save"] | ["stop"] if control::send(words[0]) => Ok(()),
-        ["save"] | ["stop"] => Err("Клипин не запущен".into()),
+        ["save"] | ["mark"] | ["stop"] if control::send(words[0]) => Ok(()),
+        ["save"] | ["mark"] | ["stop"] => Err("Клипин не запущен".into()),
         ["autostart", "on"] => system::set_autostart(true),
         ["autostart", "off"] => system::set_autostart(false),
-        _ => Err(format!("не знаю команду «{}». Есть: save, stop, autostart on, autostart off", words.join(" "))),
+        ["cs2", "off"] => gsi::remove_config(),
+        _ => Err(format!("не знаю команду «{}». Есть: save, mark, stop, autostart on, autostart off, cs2 off", words.join(" "))),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -64,5 +65,5 @@ fn record(home: PathBuf) -> Result<(), String> {
         Settings { folder: folder.unwrap_or(usual.folder.clone()), ..usual }
     });
     log::write("запись запущена");
-    engine::run(settings)
+    engine::run(settings, &home)
 }

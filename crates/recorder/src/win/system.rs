@@ -1,13 +1,20 @@
 //! Мелочи Windows: автозапуск, папка ShadowPlay, приоритет и отсутствие хозяина.
 
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY,
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY,
+    RRF_RT_REG_SZ,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, TerminateProcess, ABOVE_NORMAL_PRIORITY_CLASS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Shell::{
+    SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+};
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const NAME: PCWSTR = w!("Klipin");
@@ -30,12 +37,33 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 
 /// Куда складывал клипы ShadowPlay: при первом запуске продолжаем там же.
 pub fn shadowplay_folder() -> Option<String> {
+    read_text(SHADOWPLAY, w!("DefaultPathW"), RRF_RT_REG_BINARY)
+}
+
+pub fn steam_folder() -> Option<String> {
+    read_text(w!(r"Software\Valve\Steam"), w!("SteamPath"), RRF_RT_REG_SZ)
+}
+
+/// Убирает файл в корзину: удалённое по ошибке можно вернуть.
+pub fn recycle(path: &Path) -> Result<(), String> {
+    let list: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut operation = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(list.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    match unsafe { SHFileOperationW(&mut operation) } {
+        0 => Ok(()),
+        code => Err(format!("корзина не приняла, код {code}")),
+    }
+}
+
+fn read_text(key: PCWSTR, name: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<String> {
     let mut buffer = [0u16; 520];
     let mut bytes = std::mem::size_of_val(&buffer) as u32;
     let out = Some(buffer.as_mut_ptr().cast());
-    let status = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, SHADOWPLAY, w!("DefaultPathW"), RRF_RT_REG_BINARY, None, out, Some(&mut bytes))
-    };
+    let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, kind, None, out, Some(&mut bytes)) };
     check(status).ok()?;
     let end = buffer.iter().position(|&c| c == 0)?;
     Some(String::from_utf16_lossy(&buffer[..end])).filter(|path| !path.is_empty())

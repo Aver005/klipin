@@ -1,6 +1,7 @@
-//! Клавиша сохранения. Слушаем ввод рядом с игрой, а не вместо неё: клавиша по-прежнему
-//! печатает и работает в игре. Сверяем по месту на клавиатуре, поэтому NumLock не мешает.
+//! Клавиши «сохранить» и «метка». Слушаем ввод рядом с игрой, а не вместо неё: они по-прежнему
+//! печатают и работают в игре. Сверяем по месту на клавиатуре, поэтому NumLock не мешает.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::w;
@@ -75,16 +76,20 @@ fn place_of(key: &str) -> Option<(u16, bool)> {
     (scan != 0).then_some((scan as u16, false))
 }
 
-struct Listener {
+struct Button {
     key: Key,
-    pressed: Box<dyn Fn() + Send + Sync>,
+    down: AtomicBool,
+    pressed: Action,
 }
 
-static LISTENER: OnceLock<Listener> = OnceLock::new();
+pub type Action = Box<dyn Fn() + Send + Sync>;
 
-/// Зовёт `pressed` на каждое нажатие. Удержание считается одним.
-pub fn listen(key: Key, pressed: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
-    LISTENER.set(Listener { key, pressed: Box::new(pressed) }).map_err(|_| "клавиши уже слушаются")?;
+static BUTTONS: OnceLock<Vec<Button>> = OnceLock::new();
+
+/// Зовёт действие на каждое нажатие его клавиши. Удержание считается одним.
+pub fn listen(keys: Vec<(Key, Action)>) -> Result<(), String> {
+    let buttons = keys.into_iter().map(|(key, pressed)| Button { key, down: AtomicBool::new(false), pressed }).collect();
+    BUTTONS.set(buttons).map_err(|_| "клавиши уже слушаются")?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let ready = open_window().map_err(|e| e.message());
@@ -131,28 +136,23 @@ extern "system" fn on_message(window: HWND, message: u32, wide: WPARAM, long: LP
 }
 
 fn on_input(handle: HRAWINPUT) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static DOWN: AtomicBool = AtomicBool::new(false);
-
     let mut input = RAWINPUT::default();
     let mut size = std::mem::size_of::<RAWINPUT>() as u32;
     let header = std::mem::size_of::<RAWINPUTHEADER>() as u32;
     let read = unsafe { GetRawInputData(handle, RID_INPUT, Some((&raw mut input).cast()), &mut size, header) };
-    let Some(listener) = LISTENER.get() else { return };
     if read == u32::MAX || input.header.dwType != RIM_TYPEKEYBOARD.0 {
         return;
     }
     // SAFETY: тип проверен строкой выше.
     let keyboard = unsafe { input.data.keyboard };
     let flags = keyboard.Flags as u32;
-    if keyboard.MakeCode != listener.key.scan || (flags & RI_KEY_E0 != 0) != listener.key.extended {
-        return;
-    }
+    let place = (keyboard.MakeCode, flags & RI_KEY_E0 != 0);
     let down = flags & RI_KEY_BREAK == 0;
-    if down && !DOWN.swap(true, Ordering::Relaxed) && listener.key.held_modifiers() {
-        (listener.pressed)();
-    } else if !down {
-        DOWN.store(false, Ordering::Relaxed);
+    for button in BUTTONS.get().into_iter().flatten().filter(|b| (b.key.scan, b.key.extended) == place) {
+        let was_down = button.down.swap(down, Ordering::Relaxed);
+        if down && !was_down && button.key.held_modifiers() {
+            (button.pressed)();
+        }
     }
 }
 

@@ -76,12 +76,12 @@ type Writer = Mp4Writer<BufWriter<File>>;
 
 fn write_frame(writer: &mut Writer, frame: Option<&VideoPacket>) -> io::Result<()> {
     let Some(p) = frame else { return Ok(()) };
-    writer.write_sample(0, Stamp { pts: p.pts, dts: p.dts }, &p.data, p.key)
+    writer.write_sample(0, Stamp { pts: p.pts, dts: p.dts }, &p.data.load()?, p.key)
 }
 
 fn write_sound(writer: &mut Writer, track: usize, packet: Option<&AudioPacket>) -> io::Result<()> {
     let Some(p) = packet else { return Ok(()) };
-    writer.write_sample(track + 1, p.pts, &p.data, true)
+    writer.write_sample(track + 1, p.pts, &p.data.load()?, true)
 }
 
 fn specs(clip: &Clip, audio: &[AudioFormat]) -> io::Result<Vec<TrackSpec>> {

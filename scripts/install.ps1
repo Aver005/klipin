@@ -20,7 +20,8 @@ $log = Join-Path $env:LOCALAPPDATA 'Klipin\klipin.log'
 Write-Host "Клипин работает и будет запускаться вместе с компом.`n"
 Get-Content $log -Tail 3 -Encoding utf8
 $settings = Get-Content (Join-Path $env:LOCALAPPDATA 'Klipin\settings.json') -Raw -Encoding utf8 | ConvertFrom-Json
-Write-Host "`nКлипы: $($settings.folder)`nСохранить: $($settings.saveKey), последние $($settings.clipSeconds) секунд"
+Write-Host "`nКлипы: $($settings.folder)`nСохранить: $($settings.saveKey), метка: $($settings.markKey)"
+if (Get-Process cs2 -ErrorAction SilentlyContinue) { Write-Host "`nCS2 запущена. Убийства она начнёт присылать после перезапуска." }
 if (Get-Process nvsphelper64 -ErrorAction SilentlyContinue) {
   Write-Host "`nВключён Instant Replay от NVIDIA. Выключи его в NVIDIA App, иначе они мешают друг другу."
 }

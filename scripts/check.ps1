@@ -1,4 +1,4 @@
-# Живая проверка программы в отдельной папке: клавиша, клип, дорожки, сторож, запасной захват.
+# Живая проверка программы в отдельной папке: клавиши, метки, дорожки, сторож, запасной захват.
 # Настоящие настройки и клипы не трогает. Нужны ffmpeg и ffplay, вместо Discord звучит ffplay.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -15,9 +15,10 @@ function Assert($ok, $text) {
   if ($ok) { Write-Host "  ok    $text" } else { Write-Host "  СБОЙ  $text"; $script:failed++ }
 }
 
-# F24 нет на клавиатуре, поэтому нажатие никому не помешает.
-function Send-SaveKey {
-  $key = 0x87; $scan = 0x76
+# F23 и F24 нет на клавиатуре, поэтому нажатие никому не помешает.
+function Send-SaveKey { Send-Key 0x87 0x76 }
+function Send-MarkKey { Send-Key 0x86 0x6E }
+function Send-Key($key, $scan) {
   [Klipin.Keys]::keybd_event($key, $scan, 0, [UIntPtr]::Zero)
   Start-Sleep -Milliseconds 60
   [Klipin.Keys]::keybd_event($key, $scan, 2, [UIntPtr]::Zero)
@@ -27,7 +28,7 @@ function Start-Klipin($name, $options) {
   $folder = Join-Path $base $name
   if (Test-Path $folder) { Remove-Item $folder -Recurse }
   [void](New-Item -ItemType Directory -Force "$folder\clips")
-  $settings = @{ folder = "$folder\clips"; clipSeconds = 8; memorySeconds = 20; saveKey = 'F24'; voiceApp = 'ffplay.exe'; desktopFps = 60 }
+  $settings = @{ folder = "$folder\clips"; clipSeconds = 8; memorySeconds = 20; saveKey = 'F24'; markKey = 'F23'; cs2Kills = $false; longestClipSeconds = 10; leadSeconds = 2; voiceApp = 'ffplay.exe'; desktopFps = 60 }
   foreach ($key in $options.Keys) { $settings[$key] = $options[$key] }
   $settings | ConvertTo-Json | Set-Content "$folder\settings.json"
   $env:KLIPIN_HOME = $folder
@@ -42,7 +43,18 @@ function Stop-Klipin($run) {
 }
 
 function Get-RecordId { (Get-CimInstance Win32_Process -Filter "Name='klipin.exe'" | Where-Object CommandLine -match 'record').ProcessId }
-function Get-Clips($run) { @(Get-ChildItem "$($run.Folder)\clips" -Recurse -Filter *.mp4) }
+function Get-Clips($run) { @(Get-ChildItem "$($run.Folder)\clips" -Recurse -Filter *.mp4 | Where-Object FullName -notmatch 'Черновики') }
+function Get-Drafts($run) { @(Get-ChildItem "$($run.Folder)\clips\Черновики" -Recurse -Filter *.mp4 -ErrorAction SilentlyContinue) }
+function Get-Length($file) { [double](ffprobe -v error -show_entries format=duration -of csv=p=0 $file) }
+
+# Так сообщения шлёт сама CS2.
+function Send-Kill($token, $kills, $round) {
+  $body = @{
+    auth = @{ token = $token }; provider = @{ steamid = '1' }; map = @{ name = 'de_dust2'; mode = 'competitive' }
+    player = @{ steamid = '1'; state = @{ round_kills = $round }; match_stats = @{ kills = $kills } }
+  } | ConvertTo-Json -Depth 5
+  [void](Invoke-WebRequest 'http://127.0.0.1:47815' -Method Post -Body $body -TimeoutSec 3)
+}
 
 # Насколько тон громче соседних частот: так музыка на компе не путает проверку.
 # Начало клипа пропускаем: новую программу Клипин замечает за 3 секунды.
@@ -104,7 +116,39 @@ try {
   Stop-Klipin $run
   Assert ((Get-Clips $run).Count -eq 2) 'остановка сразу после клавиши не съела клип'
   Get-Content "$($run.Folder)\klipin.log" | ForEach-Object { "        $_" }
+  Write-Host 'Метки и убийства'
+  $run = Start-Klipin 'marks' @{ clipSeconds = 5; longestClipSeconds = 12; memorySeconds = 22; cs2Kills = $true }
+  Start-Sleep 4
+  $token = Get-Content "$($run.Folder)\cs2-token"
+  Send-Kill $token 0 0
+  Send-MarkKey
+  $marked = Get-Date
+  Start-Sleep 14
+  $spool = @(Get-ChildItem "$($run.Folder)\clips" -Force -Filter .klipin-*.tmp)
+  Start-Sleep 13
+  $spool += @(Get-ChildItem "$($run.Folder)\clips" -Force -Filter .klipin-*.tmp)
+  Assert ($spool.Count -ge 1) 'старое за меткой ушло на диск'
+  $expected = ((Get-Date) - $marked).TotalSeconds + 2
+  Send-SaveKey
+  Start-Sleep 3
+  $clips = Get-Clips $run
+  $length = if ($clips) { Get-Length $clips[0].FullName }
+  Assert ([math]::Abs($length - $expected) -lt 3) "клип начинается до метки: $length с, ждали около $([math]::Round($expected))"
+  if ($clips) { Test-Clip $clips[0].FullName }
+  1..4 | ForEach-Object { Send-Kill $token $_ $_; Start-Sleep -Milliseconds 1500 }
+  Send-SaveKey
+  Start-Sleep 2
+  $second = Get-Clips $run | Sort-Object LastWriteTime | Select-Object -Last 1
+  $length = Get-Length $second.FullName
+  Assert ($length -gt 7 -and $length -lt 14.5) "убийства раздвинули обычный клип с 5 до $length с"
+  1..4 | ForEach-Object { Send-Kill $token (4 + $_) $_; Start-Sleep -Milliseconds 300 }
+  Stop-Klipin $run
+  Assert ((Get-Drafts $run).Count -eq 1) 'четыре убийства без сохранения попали в черновики'
+  Assert (-not (Get-ChildItem "$($run.Folder)\clips" -Force -Filter .klipin-*.tmp)) 'временный файл исчез'
+  Get-Content "$($run.Folder)\klipin.log" | ForEach-Object { "        $_" }
 } finally {
+  # Проверка кладёт в CS2 файл со своим ключом. Установленный Клипин при запуске положит свой.
+  Start-Process (Join-Path $root 'target\release\klipin.exe') -ArgumentList 'cs2', 'off' -Wait
   Remove-Item Env:KLIPIN_HOME -ErrorAction SilentlyContinue
   if ($tone -and -not $tone.HasExited) { $tone.Kill() }
   Get-Process klipin -ErrorAction SilentlyContinue | Stop-Process -Force

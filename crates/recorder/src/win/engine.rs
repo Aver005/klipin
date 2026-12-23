@@ -1,7 +1,7 @@
 //! Сердце программы: собирает кадры и звук в память, по клавише пишет клип и следит,
 //! чтобы запись не умерла молча.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use super::audio::{AudioCapture, AudioEvent, Track};
 use super::clock;
 use super::control::{self, Command};
-use super::keys::{self, Key};
+use super::drafts;
+use super::gsi;
+use super::keys::{self, Action, Key};
 use super::nvenc::Encoded;
 use super::scene::{Rules, Scene};
 use super::sounds::{self, Sound};
@@ -17,12 +19,16 @@ use super::system;
 use super::video::{Video, VideoEvent, VideoOptions};
 use crate::alerts::{Alerts, Trouble};
 use crate::clip::{self, AudioFormat};
-use crate::history::{Clip, History, VideoFormat, VideoPacket, SECOND};
+use crate::cs2::Kill;
+use crate::history::{Clip, History, Limits, VideoFormat, VideoPacket, SECOND};
 use crate::log;
+use crate::marks::{self, Marks};
 use crate::nal;
 use crate::settings::Settings;
 
-const USUAL_KEY: &str = "Numpad5";
+/// После последнего убийства серия ещё немного идёт в черновик, и столько ждём клавишу.
+const AFTERMATH: i64 = 8 * SECOND;
+const DRAFT_WAIT: Duration = Duration::from_secs(60);
 /// Столько даём на запись последних клипов и закрытие драйвера при остановке.
 const LAST_CALL: Duration = Duration::from_secs(20);
 /// Картинка вернулась, если кадры идут подряд столько. Один кадр между сбоями не считается.
@@ -43,26 +49,41 @@ enum Message {
     Video(VideoEvent),
     Audio(usize, AudioEvent),
     Command(Command),
-    Written(Result<PathBuf, String>),
+    Kill(i64, Kill),
+    Written { result: Result<PathBuf, String>, draft: bool },
 }
 
 struct Job {
     clips: Vec<Clip>,
     game: String,
     time: String,
+    draft: bool,
 }
 
-pub fn run(settings: Settings) -> Result<(), String> {
+/// Серия убийств за раунд. Не сохранил сам — уйдёт в черновики.
+struct Streak {
+    from: i64,
+    to: i64,
+    kills: usize,
+    due: Option<Instant>,
+}
+
+pub fn run(settings: Settings, home: &Path) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     let commands = tx.clone();
     control::listen(move |command| commands.send(Message::Command(command)).is_ok()).map_err(|e| e.message())?;
-    let presses = tx.clone();
-    // Опечатка в клавише не повод остаться без записи.
-    let key = Key::parse(&settings.save_key).or_else(|why| {
-        log::write(&format!("{why}, беру {USUAL_KEY}"));
-        Key::parse(USUAL_KEY)
-    })?;
-    keys::listen(key, move || drop(presses.send(Message::Command(Command::Save))))?;
+    let usual = Settings::default();
+    keys::listen(vec![
+        (key_or(&settings.save_key, &usual.save_key)?, on_press(&tx, Command::Save)),
+        (key_or(&settings.mark_key, &usual.mark_key)?, on_press(&tx, Command::Mark)),
+    ])?;
+    if settings.cs2_kills {
+        let kills = tx.clone();
+        if let Err(e) = gsi::listen(home, move |kill| drop(kills.send(Message::Kill(clock::now(), kill)))) {
+            log::write(&format!("убийства из CS2 не слышу: {e}"));
+        }
+    }
+    drafts::keep_tidy(&settings.folder, settings.draft_days);
     let mut engine = Engine::new(settings, tx);
     if let Err(why) = engine.run(&rx) {
         // Выходим сразу: поток, зависший в драйвере, не дождался бы никто, даже сторож.
@@ -75,6 +96,19 @@ pub fn run(settings: Settings) -> Result<(), String> {
     });
     engine.finish_writing(&rx);
     Ok(())
+}
+
+/// Опечатка в клавише не повод остаться без записи.
+fn key_or(wanted: &str, usual: &str) -> Result<Key, String> {
+    Key::parse(wanted).or_else(|why| {
+        log::write(&format!("{why}, беру {usual}"));
+        Key::parse(usual)
+    })
+}
+
+fn on_press(tx: &Sender<Message>, command: Command) -> Action {
+    let tx = tx.clone();
+    Box::new(move || drop(tx.send(Message::Command(command))))
 }
 
 struct Engine {
@@ -95,6 +129,9 @@ struct Engine {
     alerts: Alerts,
     steady_since: Option<Instant>,
     pressed: Option<(Instant, i64)>,
+    marks: Marks,
+    rules: marks::Rules,
+    streak: Option<Streak>,
     writer: Sender<Job>,
     /// Клипы, которые ещё пишутся на диск.
     writing: usize,
@@ -115,15 +152,18 @@ impl Engine {
             quality: settings.quality,
         };
         let frames = tx.clone();
-        let keep = settings.memory_seconds as i64 * SECOND;
+        let limits = Limits {
+            keep: settings.memory_seconds as i64 * SECOND,
+            max_bytes: settings.max_memory_mb as usize * 1_000_000,
+            spool: settings.folder.clone(),
+        };
         Self {
             _audio: audio.collect(),
             video: Video::start(options, move |event| frames.send(Message::Video(event)).is_ok()),
             scene: Scene::watch(Rules { games: settings.games.clone(), not_games: settings.not_games.clone() }),
-            history: History::new(tracks.len(), keep, settings.max_memory_mb as usize * 1_000_000),
+            history: History::new(tracks.len(), limits),
             writer: start_writer(&settings, &tracks, tx),
             tracks,
-            settings,
             params: Default::default(),
             size: (0, 0),
             begun: false,
@@ -133,7 +173,16 @@ impl Engine {
             alerts: Alerts::default(),
             steady_since: None,
             pressed: None,
+            marks: Marks::default(),
+            rules: marks::Rules::new(
+                settings.clip_seconds,
+                settings.longest_clip_seconds,
+                settings.lead_seconds,
+                settings.forget_minutes,
+            ),
+            streak: None,
             writing: 0,
+            settings,
         }
     }
 
@@ -148,15 +197,18 @@ impl Engine {
                 Ok(Message::Command(Command::Save)) => {
                     self.pressed.get_or_insert((Instant::now(), clock::now()));
                 }
+                Ok(Message::Command(Command::Mark)) => self.on_mark(),
+                Ok(Message::Kill(at, kill)) => self.on_kill(at, kill),
                 Ok(Message::Video(event)) => self.on_video(event),
                 Ok(Message::Audio(track, event)) => self.on_audio(track, event),
-                Ok(Message::Written(result)) => self.on_written(result),
+                Ok(Message::Written { result, draft }) => self.on_written(result, draft),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err("потоки записи остановились".into()),
             }
             if self.pressed.is_some_and(|(at, _)| at.elapsed() >= SETTLE) {
                 self.save();
             }
+            self.keep_forgotten();
             let playing = self.scene.is_playing();
             let step = if playing { 1 } else { self.settings.game_fps / self.settings.desktop_fps };
             self.video.control.step.store(step.max(1), Ordering::Relaxed);
@@ -168,21 +220,81 @@ impl Engine {
     /// Остановка не должна съесть клип, который только что попросили.
     fn finish_writing(&mut self, rx: &Receiver<Message>) {
         self.save();
+        self.draft_marked("останавливаюсь");
+        self.draft_streak();
         while self.writing > 0 {
             match rx.recv() {
-                Ok(Message::Written(result)) => self.on_written(result),
+                Ok(Message::Written { result, draft }) => self.on_written(result, draft),
                 Ok(_) => {}
                 Err(_) => return,
             }
         }
     }
 
-    fn on_written(&mut self, result: Result<PathBuf, String>) {
+    fn on_mark(&mut self) {
+        self.marks.add_manual(clock::now());
+        self.history.pin(self.marks.pin(&self.rules));
+        log::write("метка");
+        sounds::play(Sound::Marked);
+    }
+
+    fn on_kill(&mut self, at: i64, kill: Kill) {
+        self.marks.add_auto(at, &self.rules);
+        let from = match &self.streak {
+            Some(streak) if kill.in_round > streak.kills => streak.from,
+            // Начался новый раунд, а прошлая серия ещё ждёт своего часа.
+            Some(_) => {
+                self.draft_streak();
+                at - self.rules.lead
+            }
+            None => at - self.rules.lead,
+        };
+        let strong = kill.counts && kill.in_round >= self.settings.draft_kills;
+        let due = strong.then(|| Instant::now() + DRAFT_WAIT);
+        self.streak = Some(Streak { from, to: at + AFTERMATH, kills: kill.in_round, due });
+    }
+
+    /// Забытое не пропадает: через время уходит в черновики само.
+    fn keep_forgotten(&mut self) {
+        if let Some(e) = self.history.take_trouble() {
+            log::write(&format!("беда. метку не удержать, диск не принимает: {e}"));
+            self.marks.clear_until(clock::now());
+            sounds::play(Sound::Alarm);
+        }
+        if self.marks.is_forgotten(clock::now(), &self.rules) {
+            self.draft_marked("метка забыта");
+        }
+        if self.streak.as_ref().and_then(|s| s.due).is_some_and(|due| Instant::now() >= due) {
+            self.draft_streak();
+        }
+    }
+
+    fn draft_marked(&mut self, why: &str) {
+        let (Some(from), Some(last)) = (self.marks.pin(&self.rules), self.marks.last_manual()) else { return };
+        log::write(&format!("{why}, кладу в черновики"));
+        let to = (last + self.rules.usual).min(clock::now());
+        self.write(from, to, true);
+        self.marks.clear_until(clock::now());
+        self.history.pin(None);
+    }
+
+    fn draft_streak(&mut self) {
+        // Метка держит то же самое, серия попадёт в её клип.
+        let ready = self.streak.take().filter(|s| s.due.is_some() && !self.marks.has_manual());
+        if let Some(streak) = ready {
+            log::write(&format!("{} убийства за раунд, кладу в черновики", streak.kills));
+            self.write(streak.from, streak.to, true);
+        }
+    }
+
+    fn on_written(&mut self, result: Result<PathBuf, String>, draft: bool) {
         self.writing -= 1;
         match result {
             Ok(path) => {
-                log::write(&format!("клип сохранён: {}", path.display()));
-                sounds::play(Sound::Saved);
+                log::write(&format!("{} сохранён: {}", if draft { "черновик" } else { "клип" }, path.display()));
+                if !draft {
+                    sounds::play(Sound::Saved);
+                }
             }
             Err(why) => {
                 log::write(&format!("беда. клип не сохранился: {why}"));
@@ -270,30 +382,39 @@ impl Engine {
 
     fn save(&mut self) {
         let Some((_, to)) = self.pressed.take() else { return };
-        let from = to - self.settings.clip_seconds as i64 * SECOND;
-        let mut clips = self.history.cut(from, to);
-        let longest = clips.iter().map(Clip::duration).max().unwrap_or(0);
-        clips.retain(|c| c.duration() >= SCRAP.min(longest));
-        if clips.is_empty() {
+        let from = self.marks.clip_start(to, &self.rules);
+        if !self.write(from, to, false) {
             log::write("сохранять пока нечего");
             sounds::play(Sound::Alarm);
             return;
         }
+        // Серия уже в клипе, второй раз в черновики не нужна.
+        if self.streak.as_ref().is_some_and(|s| s.from >= from) {
+            self.streak = None;
+        }
+        self.marks.clear_until(to);
+        self.history.pin(self.marks.pin(&self.rules));
+    }
+
+    /// Отдаёт отрезок на запись. `false` — в памяти его нет.
+    fn write(&mut self, from: i64, to: i64, draft: bool) -> bool {
+        let mut clips = self.history.cut(from, to);
+        let longest = clips.iter().map(Clip::duration).max().unwrap_or(0);
+        clips.retain(|c| c.duration() >= SCRAP.min(longest));
+        let count = clips.len();
         let game = self.scene.game_since(from).unwrap_or_else(|| "Desktop".into());
         let time = clock::local_time(".", " - ", ".");
-        let count = clips.len();
-        if self.writer.send(Job { clips, game, time }).is_ok() {
-            self.writing += count;
-        } else {
-            sounds::play(Sound::Alarm);
-        }
+        let sent = count > 0 && self.writer.send(Job { clips, game, time, draft }).is_ok();
+        self.writing += if sent { count } else { 0 };
+        sent
     }
 }
 
 /// Пишет клипы в стороне, чтобы медленный диск не задержал запись.
 fn start_writer(settings: &Settings, tracks: &[Track], done: Sender<Message>) -> Sender<Job> {
     // Нет диска или места в основной папке — кладём в обычные «Видео», но не теряем.
-    let folders = [settings.folder.clone(), Settings::default().folder];
+    let usual = [settings.folder.clone(), Settings::default().folder];
+    let spare = usual.clone().map(|folder| drafts::folder(&folder));
     let formats: Vec<_> = tracks
         .iter()
         .map(|t| AudioFormat { title: t.title(), channels: t.channels(), bytes_per_second: t.bytes_per_second() })
@@ -301,10 +422,11 @@ fn start_writer(settings: &Settings, tracks: &[Track], done: Sender<Message>) ->
     let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         for job in rx {
+            let folders = if job.draft { &spare } else { &usual };
             let many = job.clips.len() > 1;
             for (i, clip) in job.clips.iter().enumerate() {
-                let result = write_anywhere(&folders, &job, many.then_some(i + 1), clip, &formats);
-                if done.send(Message::Written(result)).is_err() {
+                let result = write_anywhere(folders, &job, many.then_some(i + 1), clip, &formats);
+                if done.send(Message::Written { result, draft: job.draft }).is_err() {
                     return;
                 }
             }

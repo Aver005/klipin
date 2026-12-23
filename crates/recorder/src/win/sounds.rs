@@ -9,6 +9,8 @@ const RATE: u32 = 48_000;
 pub enum Sound {
     /// Нажатие принято, клип пишется.
     Saved,
+    /// Метка поставлена. Короткий и тихий, чтобы не мешал в бою.
+    Marked,
     Alarm,
 }
 
@@ -16,6 +18,7 @@ pub enum Sound {
 fn notes(sound: Sound) -> &'static [(f32, u32)] {
     match sound {
         Sound::Saved => &[(880.0, 70), (1318.5, 130)],
+        Sound::Marked => &[(1046.5, 60)],
         Sound::Alarm => &[(330.0, 180), (0.0, 80), (330.0, 180), (0.0, 80), (247.0, 350)],
     }
 }

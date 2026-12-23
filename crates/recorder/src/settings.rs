@@ -13,10 +13,23 @@ use crate::log;
 pub struct Settings {
     /// Куда складывать клипы, внутри будет папка на каждую игру.
     pub folder: PathBuf,
+    /// Обычный клип.
     pub clip_seconds: u32,
+    /// До такой длины его раздвигают убийства. Ручные метки предела не знают.
+    pub longest_clip_seconds: u32,
+    /// Запас перед меткой.
+    pub lead_seconds: u32,
     pub memory_seconds: u32,
     pub max_memory_mb: u32,
     pub save_key: String,
+    pub mark_key: String,
+    /// Через столько минут метка без сохранения уходит в черновики.
+    pub forget_minutes: u32,
+    pub draft_days: u32,
+    /// Узнавать об убийствах от CS2.
+    pub cs2_kills: bool,
+    /// Столько убийств за раунд попадает в черновики само.
+    pub draft_kills: usize,
     pub game_fps: u32,
     pub desktop_fps: u32,
     /// Меньше число — лучше картинка и больше файл. 23 на глаз не отличить от оригинала.
@@ -54,10 +67,17 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             folder: std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Videos"),
-            clip_seconds: 90,
+            clip_seconds: 45,
+            longest_clip_seconds: 90,
+            lead_seconds: 12,
             memory_seconds: 300,
             max_memory_mb: 3000,
             save_key: "Numpad5".into(),
+            mark_key: "Numpad4".into(),
+            forget_minutes: 30,
+            draft_days: 7,
+            cs2_kills: true,
+            draft_kills: 4,
             game_fps: 60,
             desktop_fps: 30,
             quality: 23,
@@ -105,7 +125,12 @@ impl Settings {
         self.desktop_fps = self.desktop_fps.clamp(5, self.game_fps);
         self.quality = self.quality.clamp(15, 40);
         self.clip_seconds = self.clip_seconds.clamp(5, 3600);
-        self.memory_seconds = self.memory_seconds.clamp(self.clip_seconds + 10, 7200);
+        self.longest_clip_seconds = self.longest_clip_seconds.clamp(self.clip_seconds, 3600);
+        self.lead_seconds = self.lead_seconds.min(120);
+        self.memory_seconds = self.memory_seconds.clamp(self.longest_clip_seconds + 10, 7200);
+        self.forget_minutes = self.forget_minutes.clamp(1, 240);
+        self.draft_days = self.draft_days.max(1);
+        self.draft_kills = self.draft_kills.max(2);
         self.max_memory_mb = self.max_memory_mb.clamp(200, 16_000);
         self
     }
@@ -119,7 +144,7 @@ mod tests {
     fn first_run_writes_the_file_and_later_runs_read_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        let first = Settings { clip_seconds: 45, ..Default::default() };
+        let first = Settings { clip_seconds: 30, ..Default::default() };
         assert_eq!(Settings::load(&path, || first.clone()), first);
         assert_eq!(Settings::load(&path, Settings::default), first);
     }

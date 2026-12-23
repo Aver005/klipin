@@ -9,10 +9,11 @@ use windows::Win32::System::Threading::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Save,
+    Mark,
     Stop,
 }
 
-const COMMANDS: [(&str, Command); 2] = [("save", Command::Save), ("stop", Command::Stop)];
+const COMMANDS: [(&str, Command); 3] = [("save", Command::Save), ("mark", Command::Mark), ("stop", Command::Stop)];
 
 fn event_name(command: &str) -> HSTRING {
     HSTRING::from(format!(r"Local\klipin-{command}"))
