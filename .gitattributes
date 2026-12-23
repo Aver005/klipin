@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.jar binary
+*.aac binary
+*.adts binary
+*.264 binary
+*.265 binary
+*.obu binary

@@ -1,0 +1,7 @@
+target/
+*.log
+.env
+
+# Записи и замеры
+*.mp4
+/probe/
