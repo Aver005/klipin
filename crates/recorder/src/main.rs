@@ -13,6 +13,10 @@ use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALE
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Раньше всего остального: прежняя версия ещё работает и пишет в свои файлы.
+    if args == ["stop", "--wait"] {
+        return if stop_and_wait() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     let home = klipin_recorder::home();
     if let Err(e) = log::open(&home.join("klipin.log")) {
         eprintln!("журнал не открылся: {e}");
@@ -25,7 +29,6 @@ fn main() -> ExitCode {
             start(home)
         }
         ["record"] => return record(home),
-        ["stop", "--wait"] => stop_and_wait(),
         // Остановить можно и запись на паузе, поэтому просим сторожа, а без него саму запись.
         ["stop"] if control::send("quit") || control::send("stop") => Ok(()),
         ["save"] | ["mark"] | ["reload"] | ["pause"] | ["resume"] if control::send(words[0]) => Ok(()),
@@ -48,40 +51,41 @@ fn main() -> ExitCode {
 const COMMANDS: &str = "Есть: save, mark, pause, resume, stop, autostart on, autostart off, cs2 off";
 
 /// Останавливает и ждёт, пока допишется последний клип: установщику нужны свободные файлы.
-fn stop_and_wait() -> Result<(), String> {
+fn stop_and_wait() -> bool {
     const LONGEST: Duration = Duration::from_secs(25);
     let started = Instant::now();
     let is_alive = || control::is_heard("quit") || control::is_heard("stop");
     while is_alive() {
         if started.elapsed() > LONGEST {
-            return Err("Клипин не остановился вовремя".into());
+            return false;
         }
         let _ = control::send("quit") || control::send("stop");
         std::thread::sleep(Duration::from_millis(200));
     }
-    Ok(())
+    true
 }
 
-/// Есть этот файл — программа уже стояла, и выбор владельца про автозапуск трогать нельзя.
-const INSTALLED: &str = "installed";
+/// След удаления: настройки остались, но ставят нас заново, а не обновляют.
+const REMOVED: &str = "removed";
 
 fn exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| e.to_string())
 }
 
-/// Зовёт установщик, когда всё уже на месте.
+/// Зовёт установщик, когда всё уже на месте. Автозапуск включаем только на новом месте:
+/// при обновлении владелец мог выключить его сам.
 fn installed(home: &Path) -> Result<(), String> {
-    let marker = home.join(INSTALLED);
-    // Обновление могло сменить папку программы, тогда путь в автозапуске надо переписать.
-    if !marker.exists() || autostart::is_listed() {
-        autostart::set(&exe()?, true)?;
+    let was_removed = std::fs::remove_file(home.join(REMOVED)).is_ok();
+    if was_removed || !settings_path(home).exists() {
+        autostart::set(&exe()?, true)
+    } else {
+        autostart::relocate(&exe()?)
     }
-    std::fs::write(&marker, "").map_err(|e| e.to_string())
 }
 
 /// Зовёт удаление: убираем следы, которых установщик не знает.
 fn removed(home: &Path) -> Result<(), String> {
-    let _ = std::fs::remove_file(home.join(INSTALLED));
+    let _ = std::fs::write(home.join(REMOVED), "");
     autostart::set(&exe()?, false)?;
     gsi::remove_config()
 }

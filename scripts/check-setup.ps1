@@ -12,6 +12,9 @@ $old = "$env:LOCALAPPDATA\Programs\Klipin"
 $memory = 'HKCU:\Software\Curly Aver\Klipin'
 $menu = [Environment]::GetFolderPath('Programs')
 $desktop = [Environment]::GetFolderPath('Desktop')
+$oldHome = "$env:LOCALAPPDATA\Klipin"
+$newHome = "$env:APPDATA\ru.kiviuly.klipin"
+$approved = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
 $failed = 0
 
 function Assert($ok, $text) {
@@ -29,12 +32,17 @@ if (Get-Process klipin -ErrorAction SilentlyContinue) { throw 'Клипин ра
 if (Test-Path $unKey) { throw 'Клипин уже стоит из установщика, проверка его испортит.' }
 
 $savedRun = Get-Run
+$savedApproved = (Get-Item $approved).GetValue('Klipin')
 $hadOld = Test-Path $old
 if (Test-Path $base) { Remove-Item $base -Recurse }
 [void](New-Item -ItemType Directory -Force "$base\home\clips")
-@{ folder = "$base\home\clips"; notices = $false; soundVolume = 0; saveKey = 'F24'; markKey = 'F23'; cs2Kills = $false } |
-  ConvertTo-Json | Set-Content "$base\home\settings.json"
+$quiet = @{ folder = "$base\home\clips"; notices = $false; soundVolume = 0; saveKey = 'F24'; markKey = 'F23'; cs2Kills = $false } | ConvertTo-Json
+$quiet | Set-Content "$base\home\settings.json"
+# Как после удаления: настройки остались, но ставят заново.
+Set-Content "$base\home\removed" ''
 if ($hadOld) { Rename-Item $old 'Klipin.отложен' }
+# Настоящие настройки откладываем: последняя часть проверки занимает их место.
+foreach ($path in $oldHome, $newHome) { if (Test-Path $path) { Rename-Item $path "$(Split-Path $path -Leaf).отложен" } }
 if (Test-Path "$menu\Клипин.lnk") { Copy-Item "$menu\Клипин.lnk" $base }
 $env:KLIPIN_HOME = "$base\home"
 
@@ -67,6 +75,17 @@ try {
   Start-Sleep 3
   Assert (Test-Path "$base\home\last-autostart") "запомнил, что его запустила Windows: $(Get-Content "$base\home\last-autostart" -ErrorAction SilentlyContinue)"
 
+  Write-Host 'Запрет в Диспетчере задач'
+  & "$target\klipin.exe" autostart on
+  Start-Sleep 1
+  Set-ItemProperty $approved -Name Klipin -Type Binary -Value ([byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+  Assert ((Invoke-Setup $setup.FullName "/S /D=$target") -eq 0) 'обновилась'
+  Start-Sleep 3
+  Assert ((Get-Item $approved).GetValue('Klipin')[0] -eq 3) 'запрет владельца пережил обновление'
+  & "$target\klipin.exe" autostart on
+  Start-Sleep 1
+  Assert ($null -eq (Get-Item $approved).GetValue('Klipin')) 'тумблер снимает запрет'
+
   Write-Host 'Удаление'
   & "$target\klipin.exe" autostart on
   Start-Sleep 1
@@ -77,11 +96,34 @@ try {
   Assert (-not (Test-Path "$target\klipin.exe") -and -not (Test-Path "$target\klipin-window.exe")) 'программ нет'
   Assert (-not (Get-Run) -and -not (Test-Path "$menu\Klipin.lnk") -and -not (Test-Path "$desktop\Klipin.lnk")) 'автозапуска и ярлыков нет'
   Assert (Test-Path "$base\home\settings.json") 'настройки остались'
-  Get-Content "$base\home\klipin.log" | Select-String 'беда|упал|не ' | ForEach-Object { "        $_" }
+
+  Write-Host 'Переезд с первой версии: папка по умолчанию, там же старые настройки'
+  Remove-Item Env:KLIPIN_HOME
+  if (Test-Path $memory) { Remove-Item $memory -Recurse }
+  [void](New-Item -ItemType Directory -Force $oldHome)
+  $quiet | Set-Content "$oldHome\settings.json"
+  Assert ((Invoke-Setup $setup.FullName '/S') -eq 0) 'установщик закончил без ошибки'
+  Start-Sleep 4
+  Assert ((Test-Path "$oldHome\klipin.exe") -and (Test-Path "$oldHome\klipin-window.exe")) 'обе программы на месте'
+  Assert ((Test-Path "$newHome\settings.json") -and -not (Test-Path "$oldHome\settings.json")) 'настройки переехали'
+  Assert ((Get-Content "$newHome\settings.json" -Raw) -match 'F24') 'и остались теми же'
+  Assert (@(Get-Process klipin -ErrorAction SilentlyContinue).Count -eq 2) 'запись идёт'
+  Assert (-not (Get-Run)) 'выключенный автозапуск остался выключенным'
+  Assert ((Invoke-Setup "$oldHome\uninstall.exe" "/S _?=$oldHome") -eq 0) 'удалилась без ошибки'
 } finally {
-  Get-Process klipin, klipin-window -ErrorAction SilentlyContinue | Where-Object Path -like "$base*" | Stop-Process -Force
+  Get-Process klipin, klipin-window -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$base*" -or $_.Path -like "$oldHome*" } | Stop-Process -Force
   Remove-Item Env:KLIPIN_HOME -ErrorAction SilentlyContinue
   if (Test-Path $memory) { Remove-Item $memory -Recurse }
+  foreach ($path in $oldHome, $newHome) {
+    if (Test-Path "$path.отложен") {
+      if (Test-Path $path) { Remove-Item $path -Recurse }
+      Rename-Item "$path.отложен" (Split-Path $path -Leaf)
+    } elseif (Test-Path "$path\*") {
+      Remove-Item $path -Recurse
+    }
+  }
+  Remove-ItemProperty $approved -Name Klipin -ErrorAction SilentlyContinue
+  if ($savedApproved) { Set-ItemProperty $approved -Name Klipin -Type Binary -Value $savedApproved }
   if ($hadOld -and -not (Test-Path $old)) { Rename-Item "$env:LOCALAPPDATA\Programs\Klipin.отложен" 'Klipin' }
   if (Test-Path "$base\Клипин.lnk") { Copy-Item "$base\Клипин.lnk" $menu }
   if ($savedRun) { Set-ItemProperty $runKey -Name Klipin -Value $savedRun } elseif (Get-Run) { Remove-ItemProperty $runKey -Name Klipin }

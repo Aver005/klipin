@@ -144,13 +144,25 @@ impl Plate {
                 RegisterClassW(&class);
             });
             let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-            let window = CreateWindowExW(
+            // Собираем по частям: при любом сбое уже созданное уберёт Drop.
+            let memory = CreateCompatibleDC(None);
+            let mut plate = Self {
+                window: HWND::default(),
+                memory,
+                bitmap: HBITMAP::default(),
+                before: HGDIOBJ::default(),
+                size,
+                place,
+                scale,
+            };
+            let (x, y) = (place.x, place.y);
+            plate.window = CreateWindowExW(
                 style,
                 w!("KlipinToast"),
                 w!("Klipin"),
                 WS_POPUP,
-                place.x,
-                place.y,
+                x,
+                y,
                 size.cx,
                 size.cy,
                 None,
@@ -158,8 +170,6 @@ impl Plate {
                 None,
                 None,
             )?;
-
-            let memory = CreateCompatibleDC(None);
             let header = BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: size.cx,
@@ -170,9 +180,8 @@ impl Plate {
             };
             let mut bits = std::ptr::null_mut();
             let info = BITMAPINFO { bmiHeader: header, ..Default::default() };
-            let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            let before = SelectObject(memory, bitmap.into());
-            let plate = Self { window, memory, bitmap, before, size, place, scale };
+            plate.bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            plate.before = SelectObject(memory, plate.bitmap.into());
             plate.draw(notice, &texts, width)?;
             Ok(plate)
         }

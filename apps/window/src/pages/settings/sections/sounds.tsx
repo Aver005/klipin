@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import { commands, type Settings } from "@/shared/api";
 import { Choice } from "@/shared/ui/choice";
 import { Hint } from "@/shared/ui/hint";
@@ -31,19 +33,24 @@ const withoutSound = (settings: Settings, id: string): Partial<Settings> => ({
 
 export function Sounds({ settings, sounds, onChange, onAct }: SectionProps) {
   const { soundVolume } = settings;
+  const [adding, setAdding] = useState(false);
 
   const pick = (field: SoundField, id: string) => {
     onChange({ [field]: id });
     void commands.playSound(id, soundVolume);
   };
-  const add = (field: SoundField) =>
-    onAct(async () => {
+  // Пока один файл расшифровывается, второй не берём: они перепутались бы.
+  const add = async (field: SoundField) => {
+    setAdding(true);
+    await onAct(async () => {
       const id = await addSound();
       if (id) pick(field, id);
     });
+    setAdding(false);
+  };
   const remove = (id: string) => {
     onChange(withoutSound(settings, id));
-    onAct(() => commands.removeSound(id));
+    void onAct(() => commands.removeSound(id));
   };
 
   return (
@@ -64,7 +71,8 @@ export function Sounds({ settings, sounds, onChange, onAct }: SectionProps) {
           sounds={sounds}
           value={settings[field]}
           onPick={(id) => pick(field, id)}
-          onAdd={() => add(field)}
+          adding={adding}
+          onAdd={() => void add(field)}
           onRemove={remove}
         />
       ))}

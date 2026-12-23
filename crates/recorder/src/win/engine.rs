@@ -63,6 +63,8 @@ enum Message {
 struct Written {
     result: Result<Saved, String>,
     draft: bool,
+    from: i64,
+    to: i64,
 }
 
 struct Saved {
@@ -77,6 +79,8 @@ struct Job {
     game: String,
     at: Moment,
     draft: bool,
+    from: i64,
+    to: i64,
     /// По порядку: основная папка и запасная.
     naming: [Naming; 2],
 }
@@ -364,9 +368,11 @@ impl Engine {
     }
 
     fn draft_marked(&mut self, why: &str) {
-        let (Some(from), Some(last)) = (self.marks.pin(&self.rules), self.marks.last_manual()) else { return };
+        // Серия, которая ещё ждёт своей минуты, либо войдёт сюда, либо ляжет рядом.
+        self.draft_streak();
+        let (Some(from), Some(end)) = (self.marks.pin(&self.rules), self.marks.end(&self.rules)) else { return };
         log::write(&format!("{why}, кладу в черновики"));
-        let to = (last + self.rules.usual).min(clock::now());
+        let to = end.min(clock::now());
         self.write(from, to, true);
         self.marks.clear_until(clock::now());
         self.history.pin(None);
@@ -377,13 +383,14 @@ impl Engine {
         let Some(streak) = self.streak.take().filter(|_| due.is_some()) else { return };
         // Метка раньше серии держит и её: серия попадёт в тот же клип.
         if self.marks.pin(&self.rules).is_some_and(|pin| pin <= streak.from) {
+            self.marks.hold_until(streak.last + AFTERMATH);
             return;
         }
         log::write(&format!("убийств за раунд: {}, кладу в черновики", streak.kills));
         self.write(streak.from, streak.last + AFTERMATH, true);
     }
 
-    fn on_written(&mut self, Written { result, draft }: Written) {
+    fn on_written(&mut self, Written { result, draft, from, to }: Written) {
         self.writing -= 1;
         match result {
             Ok(saved) => {
@@ -398,8 +405,10 @@ impl Engine {
                 log::write(&format!("беда. клип не сохранился: {why}"));
                 // Путь длинный и съел бы саму причину, он есть в журнале.
                 self.fail("Клип не сохранился", why.rsplit(": ").next().unwrap_or(&why));
-                // Записи нет, значит, повторить этот кусок можно.
-                self.saved_until = i64::MIN;
+                // Этого куска на диске нет, пусть попадёт в следующий клип.
+                if !draft && self.saved_until == to {
+                    self.saved_until = from;
+                }
             }
         }
     }
@@ -535,7 +544,7 @@ impl Engine {
         let game = self.scene.game_since(from).unwrap_or_else(|| "Desktop".into());
         let (date, time) = clock::local_time(".", ".");
         let naming = clip_folders(&self.settings).map(|folder| self.naming(folder, draft));
-        let sent = count > 0 && self.writer.send(Job { clips, game, at: Moment { date, time }, draft, naming }).is_ok();
+        let sent = count > 0 && self.writer.send(Job { clips, game, at: Moment { date, time }, draft, from, to, naming }).is_ok();
         self.writing += if sent { count } else { 0 };
         sent
     }
@@ -557,7 +566,7 @@ fn start_writer(tracks: &[Track], done: Sender<Message>) -> Sender<Job> {
             let many = job.clips.len() > 1;
             for (i, clip) in job.clips.iter().enumerate() {
                 let result = write_anywhere(&job, many.then_some(i + 1), clip, &formats);
-                if done.send(Message::Written(Written { result, draft: job.draft })).is_err() {
+                if done.send(Message::Written(Written { result, draft: job.draft, from: job.from, to: job.to })).is_err() {
                     return;
                 }
             }
@@ -614,7 +623,7 @@ impl Pulse {
             game: engine.scene.current(),
             held_seconds: engine.history.held() / SECOND,
             memory_mb: engine.history.bytes() / 1_000_000,
-            marked: engine.marks.last_manual().is_some(),
+            marked: engine.marks.count_manual() > 0,
             trouble: engine.alerts.first().map(String::from),
         });
         *self = Self { at: Instant::now(), beat: self.beat + 1, encoded };

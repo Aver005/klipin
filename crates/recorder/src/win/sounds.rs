@@ -9,6 +9,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
 
 use super::decode;
+use crate::clip;
 use crate::settings::Settings;
 use crate::tones::{self, RATE};
 
@@ -133,9 +134,18 @@ fn wave(pcm: &[u8]) -> Vec<u8> {
 }
 
 /// Свой звук в хранилище: просто отсчёты, без заголовка.
+const KEPT: &str = ".pcm";
+
 fn file_name(name: &str) -> String {
-    let safe: String = name.chars().filter(|c| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c)).take(60).collect();
-    format!("{}.pcm", safe.trim())
+    let short: String = name.chars().take(60).collect();
+    format!("{}{KEPT}", clip::safe_name(&short))
+}
+
+/// Свободное имя: второй «удар» из другой папки не затрёт первый. Тот же самый файл берём как есть.
+fn free_name(name: &str, bytes: &[u8], folder: &Path) -> String {
+    let numbered = (2..).map(|n| format!("{name} ({n})"));
+    let taken = |name: &String| fs::read(folder.join(file_name(name))).is_ok_and(|kept| kept != bytes);
+    std::iter::once(name.to_string()).chain(numbered).find(|name| !taken(name)).unwrap_or_default()
 }
 
 /// Принимает файл владельца и возвращает его имя для настроек.
@@ -159,16 +169,17 @@ pub fn store(name: &str, samples: &[i16], home: &Path) -> Result<String, String>
     let bytes: Vec<u8> = samples.iter().flat_map(|&s| ((s as f32 * gain) as i16).to_le_bytes()).collect();
     let folder = folder(home);
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    fs::write(folder.join(file_name(name)), bytes).map_err(|e| e.to_string())?;
-    let stored = file_name(name);
-    Ok(format!("{OWN}{}", stored.trim_end_matches(".pcm")))
+    let short: String = name.chars().take(50).collect();
+    let stored = file_name(&free_name(&short, &bytes, &folder));
+    fs::write(folder.join(&stored), bytes).map_err(|e| e.to_string())?;
+    Ok(format!("{OWN}{}", stored.strip_suffix(KEPT).unwrap_or(&stored)))
 }
 
 /// Свои звуки в том виде, как они записаны в настройках.
 pub fn own(home: &Path) -> Vec<String> {
     let files = fs::read_dir(folder(home)).into_iter().flatten().flatten();
     let mut names: Vec<String> =
-        files.filter_map(|f| Some(format!("{OWN}{}", f.file_name().to_string_lossy().strip_suffix(".pcm")?))).collect();
+        files.filter_map(|f| Some(format!("{OWN}{}", f.file_name().to_string_lossy().strip_suffix(KEPT)?))).collect();
     names.sort();
     names
 }
@@ -199,6 +210,20 @@ mod tests {
     }
 
     #[test]
+    fn same_names_live_side_by_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let add = |name: &str, value: i16| store(name, &[value, -value, value, 0], dir.path()).unwrap();
+        assert_eq!(add("удар", 9), "file:удар");
+        assert_eq!(add("удар", 9), "file:удар");
+        let other = store("удар", &[1, 0, 0, 1], dir.path()).unwrap();
+        assert_eq!(other, "file:удар (2)");
+        let tricky = add("клип.pcm", 9);
+        assert_eq!(tricky, "file:клип.pcm");
+        assert!(own(dir.path()).contains(&tricky));
+        assert!(load(&tricky, &folder(dir.path())).is_some());
+    }
+
+    #[test]
     fn rubbish_is_refused_in_words() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("x.mp3");
@@ -209,5 +234,6 @@ mod tests {
     #[test]
     fn a_name_cannot_lead_out_of_the_folder() {
         assert_eq!(file_name(r"..\..\settings"), "....settings.pcm");
+        assert_eq!(file_name("nul"), "_nul.pcm");
     }
 }

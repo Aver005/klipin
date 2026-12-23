@@ -1,5 +1,5 @@
 import { Plus, X } from "lucide-react";
-import { useId } from "react";
+import { useId, useRef } from "react";
 
 import type { Sound } from "@/shared/api";
 import { Section } from "@/shared/ui/section";
@@ -9,17 +9,33 @@ interface SoundPickerProps {
   sounds: Sound[];
   value: string;
   onPick: (id: string) => void;
+  adding: boolean;
   onAdd: () => void;
   onRemove: (id: string) => void;
 }
 
 /** Щелчок выбирает звук и сразу его играет. */
-export function SoundPicker({ title, sounds, value, onPick, onAdd, onRemove }: SoundPickerProps) {
+export function SoundPicker({
+  title,
+  sounds,
+  value,
+  adding,
+  onPick,
+  onAdd,
+  onRemove,
+}: SoundPickerProps) {
   const name = useId();
+  const addButton = useRef<HTMLButtonElement>(null);
+
+  // Кнопка исчезнет вместе со звуком, поэтому курсор клавиатуры переводим на соседнюю.
+  const remove = (id: string) => {
+    addButton.current?.focus();
+    onRemove(id);
+  };
 
   return (
     <Section title={title}>
-      <div role="radiogroup" aria-label={title} className="flex flex-wrap gap-1.5">
+      <div role="group" aria-label={title} className="flex flex-wrap gap-1.5">
         {sounds.map((sound) => (
           <div
             key={sound.id}
@@ -41,7 +57,7 @@ export function SoundPicker({ title, sounds, value, onPick, onAdd, onRemove }: S
               <button
                 type="button"
                 aria-label={`Убрать звук «${sound.title}»`}
-                onClick={() => onRemove(sound.id)}
+                onClick={() => remove(sound.id)}
                 className="-ml-1.5 grid h-full w-7 place-items-center opacity-60 transition-opacity hover:opacity-100"
               >
                 <X className="size-3.5" />
@@ -50,9 +66,11 @@ export function SoundPicker({ title, sounds, value, onPick, onAdd, onRemove }: S
           </div>
         ))}
         <button
+          ref={addButton}
           type="button"
+          disabled={adding}
           onClick={onAdd}
-          className="flex h-9 items-center gap-1.5 rounded-lg px-3 text-sm font-medium text-amber transition-colors hover:bg-raised"
+          className="flex h-9 items-center gap-1.5 rounded-lg px-3 text-sm font-medium text-amber transition-colors hover:bg-raised disabled:opacity-50"
         >
           <Plus className="size-4" />
           Свой файл

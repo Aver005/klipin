@@ -37,7 +37,7 @@ export function SettingsPage() {
             <Body
               {...view}
               onChange={change}
-              onAct={(action) => void act(action)}
+              onAct={act}
               onChooseFolder={() => void chooseFolder()}
             />
           )}

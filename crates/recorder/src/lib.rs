@@ -34,7 +34,8 @@ pub fn home() -> PathBuf {
     home
 }
 
-/// Первые версии держали настройки в другой папке. Забираем их один раз.
+/// Первые версии держали настройки в другой папке. Забираем их один раз. Саму папку не трогаем:
+/// теперь в неё ставится программа, и установщик может быть уже внутри.
 fn move_in(old: &Path, new: &Path) {
     if !old.join("settings.json").exists() || new.join("settings.json").exists() {
         return;
@@ -43,7 +44,6 @@ fn move_in(old: &Path, new: &Path) {
     for name in ["cs2-token", "klipin.log", "settings.json"] {
         let _ = std::fs::rename(old.join(name), new.join(name));
     }
-    let _ = std::fs::remove_dir(old);
 }
 
 pub fn settings_path(home: &Path) -> PathBuf {
@@ -69,8 +69,7 @@ mod tests {
         std::fs::write(old.join("settings.json"), "1").unwrap();
         move_in(&old, &new);
         assert_eq!(std::fs::read_to_string(new.join("settings.json")).unwrap(), "1");
-        assert!(!old.exists());
-        std::fs::create_dir_all(&old).unwrap();
+        assert!(old.is_dir() && !old.join("settings.json").exists());
         std::fs::write(old.join("settings.json"), "2").unwrap();
         move_in(&old, &new);
         assert_eq!(std::fs::read_to_string(new.join("settings.json")).unwrap(), "1");

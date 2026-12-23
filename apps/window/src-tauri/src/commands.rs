@@ -150,9 +150,10 @@ pub async fn add_sound(window: WebviewWindow, foreign: State<'_, Foreign>) -> Re
 }
 
 /// Содержимое файла, выбранного последним. Другие файлы окну не отдаём.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn foreign_sound(foreign: State<Foreign>) -> Reply<Response> {
-    const LARGEST: u64 = 100_000_000;
+    // Окно расшифровывает файл целиком: час звука занял бы гигабайты.
+    const LARGEST: u64 = 10_000_000;
     let file = foreign.0.lock().unwrap_or_else(PoisonError::into_inner).clone().ok_or("файл не выбран")?;
     if std::fs::metadata(&file).map_err(|e| e.to_string())?.len() > LARGEST {
         return Err("файл слишком большой для сигнала".into());

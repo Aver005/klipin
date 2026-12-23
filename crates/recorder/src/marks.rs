@@ -21,6 +21,8 @@ pub struct Rules {
 pub struct Marks {
     manual: Vec<i64>,
     auto: Vec<i64>,
+    /// До этого времени метка держит ещё и серию убийств, случившуюся после неё.
+    also_until: Option<i64>,
 }
 
 impl Marks {
@@ -65,14 +67,21 @@ impl Marks {
         self.manual.len()
     }
 
-    pub fn last_manual(&self) -> Option<i64> {
-        self.manual.iter().max().copied()
+    pub fn hold_until(&mut self, to: i64) {
+        self.also_until = self.also_until.max(Some(to));
+    }
+
+    /// Чем заканчивается момент, если его так и не сохранили.
+    pub fn end(&self, rules: &Rules) -> Option<i64> {
+        let last = self.manual.iter().max()? + rules.usual;
+        Some(self.also_until.map_or(last, |until| until.max(last)))
     }
 
     /// Всё до `to` уже в клипе. Метка, поставленная после нажатия, остаётся.
     pub fn clear_until(&mut self, to: i64) {
         self.manual.retain(|&mark| mark > to);
         self.auto.retain(|&mark| mark > to);
+        self.also_until = self.also_until.filter(|&until| until > to && !self.manual.is_empty());
     }
 }
 
@@ -181,6 +190,21 @@ mod tests {
         marks.add_manual(0);
         assert!(!marks.is_forgotten(1799 * S, &rules()));
         assert!(marks.is_forgotten(1801 * S, &rules()));
+    }
+
+    #[test]
+    fn a_forgotten_mark_reaches_the_kills_that_came_after_it() {
+        let mut marks = Marks::default();
+        marks.hold_until(5 * S);
+        assert_eq!(marks.end(&rules()), None);
+        marks.add_manual(100 * S);
+        assert_eq!(marks.end(&rules()), Some(145 * S));
+        marks.hold_until(190 * S);
+        marks.hold_until(170 * S);
+        assert_eq!(marks.end(&rules()), Some(190 * S));
+        marks.clear_until(200 * S);
+        marks.add_manual(300 * S);
+        assert_eq!(marks.end(&rules()), Some(345 * S));
     }
 
     #[test]

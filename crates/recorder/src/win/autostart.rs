@@ -44,11 +44,6 @@ pub fn state(exe: &Path) -> Autostart {
     }
 }
 
-/// Записаны ли мы вообще, пусть и со старым путём.
-pub fn is_listed() -> bool {
-    system::read_text(RUN, NAME, RRF_RT_REG_SZ).is_some()
-}
-
 fn command(exe: &Path) -> String {
     format!("\"{}\" {FLAG}", exe.display())
 }
@@ -70,15 +65,28 @@ fn check(status: WIN32_ERROR) -> Result<(), String> {
     }
 }
 
+fn write_path(exe: &Path) -> Result<(), String> {
+    let line = HSTRING::from(command(exe));
+    let bytes = (line.len() as u32 + 1) * 2;
+    check(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(line.as_ptr().cast()), bytes) })
+}
+
+/// Программа переехала: правит путь, если автозапуск был. Выбор владельца и запрет Windows не трогает.
+pub fn relocate(exe: &Path) -> Result<(), String> {
+    if system::read_text(RUN, NAME, RRF_RT_REG_SZ).is_some() {
+        write_path(exe)
+    } else {
+        Ok(())
+    }
+}
+
 /// Включает или выключает автозапуск и сразу проверяет, что вышло.
 pub fn set(exe: &Path, on: bool) -> Result<(), String> {
     check(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, NAME) })?;
     if !on {
         return check(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) });
     }
-    let line = HSTRING::from(command(exe));
-    let bytes = (line.len() as u32 + 1) * 2;
-    check(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(line.as_ptr().cast()), bytes) })?;
+    write_path(exe)?;
     match state(exe) {
         Autostart::On => Ok(()),
         other => Err(format!("Windows не приняла автозапуск: {other:?}")),

@@ -55,7 +55,8 @@ impl Naming {
 /// Имена, которые Windows с древних времён считает устройствами.
 const DEVICES: [&str; 6] = ["con", "prn", "aux", "nul", "com", "lpt"];
 
-fn safe_name(name: &str) -> String {
+/// Имя, которое примет Windows.
+pub fn safe_name(name: &str) -> String {
     let kept: String = name.chars().filter(|c| !c.is_control() && !r#"<>:"/\|?*®™©"#.contains(*c)).take(120).collect();
     let trimmed = kept.trim().trim_end_matches('.').trim_end();
     if trimmed.is_empty() {
