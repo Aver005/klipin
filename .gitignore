@@ -7,4 +7,4 @@ target/
 /probe/
 node_modules/
 dist/
-gen/schemas/
+**/gen/schemas/

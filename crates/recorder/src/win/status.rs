@@ -15,6 +15,8 @@ const SIZE: usize = 4096;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Status {
+    /// Растёт с каждым обновлением: по нему видно, что запись не зависла.
+    pub beat: u64,
     pub width: u32,
     pub height: u32,
     pub fps: u32,

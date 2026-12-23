@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use super::system;
@@ -16,18 +17,36 @@ pub fn folder(clips: &Path) -> PathBuf {
     clips.join(FOLDER)
 }
 
-/// Раз в час убирает из этих папок черновики старше `days` дней.
-pub fn keep_tidy(folders: [PathBuf; 2], days: u32) {
-    let age = Duration::from_secs(days as u64 * 24 * 3600);
-    std::thread::spawn(move || loop {
+/// Где и сколько хранить черновики. Настройки могут смениться на ходу.
+#[derive(Clone)]
+pub struct Shelf(Arc<Mutex<(Vec<PathBuf>, u32)>>);
+
+impl Shelf {
+    /// Раз в час убирает из этих папок черновики старше `days` дней.
+    pub fn keep_tidy(folders: Vec<PathBuf>, days: u32) -> Self {
+        let shelf = Self(Arc::new(Mutex::new((folders, days))));
+        let shared = shelf.clone();
+        std::thread::spawn(move || loop {
+            shared.tidy();
+            std::thread::sleep(LOOK);
+        });
+        shelf
+    }
+
+    pub fn change(&self, folders: Vec<PathBuf>, days: u32) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (folders, days);
+    }
+
+    fn tidy(&self) {
+        let (folders, days) = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let age = Duration::from_secs(days as u64 * 24 * 3600);
         for path in folders.iter().flat_map(|folder| expired(folder, SystemTime::now(), age)) {
             match system::recycle(&path) {
                 Ok(()) => log::write(&format!("старый черновик ушёл в корзину: {}", path.display())),
                 Err(e) => log::write(&format!("черновик не убрался: {}: {e}", path.display())),
             }
         }
-        std::thread::sleep(LOOK);
-    });
+    }
 }
 
 /// Только ролики в папках игр: чужое, что положили рядом, не трогаем.

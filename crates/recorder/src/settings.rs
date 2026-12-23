@@ -124,7 +124,7 @@ impl Settings {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
-        let draft = path.with_extension("tmp");
+        let draft = path.with_extension(format!("{}.tmp", std::process::id()));
         fs::write(&draft, serde_json::to_vec_pretty(self)?)?;
         fs::rename(draft, path)
     }
@@ -152,7 +152,7 @@ impl Settings {
         self.clip_seconds = self.clip_seconds.clamp(5, 3600);
         self.longest_clip_seconds = self.longest_clip_seconds.clamp(self.clip_seconds, 3600);
         self.lead_seconds = self.lead_seconds.min(120);
-        self.memory_seconds = self.memory_seconds.clamp(self.longest_clip_seconds + 10, 7200);
+        self.memory_seconds = self.memory_seconds.clamp(self.longest_clip_seconds, 7200);
         self.forget_minutes = self.forget_minutes.clamp(1, 240);
         self.draft_days = self.draft_days.max(1);
         self.draft_kills = self.draft_kills.max(2);
@@ -197,7 +197,7 @@ mod tests {
         let path = dir.path().join("settings.json");
         fs::write(&path, r#"{ "gameFps": 0, "clipSeconds": 600, "memorySeconds": 5 }"#).unwrap();
         let s = Settings::load(&path, Settings::default);
-        assert_eq!((s.game_fps, s.memory_seconds), (24, 610));
+        assert_eq!((s.game_fps, s.memory_seconds), (24, 600));
         assert_eq!(s.save_key, "Numpad5");
     }
 }

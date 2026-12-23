@@ -2,7 +2,7 @@
 //! видеопамять, в игру ничего не внедряется. Описания структур и смещения взяты из rbuf.
 
 use std::ffi::c_void;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Foundation::HMODULE;
@@ -151,6 +151,7 @@ const SLOT_RELEASE: usize = 3;
 const INVALIDATED: i32 = -3;
 /// Код «на экране защищённое содержимое».
 const PROTECTED: i32 = -4;
+const PROTECTED_BLINK: Duration = Duration::from_secs(1);
 /// `MAKEFOURCC('N', 'V', '1', '2')`.
 const D3DFMT_NV12: D3DFORMAT = D3DFORMAT(u32::from_le_bytes(*b"NV12"));
 
@@ -314,6 +315,7 @@ pub struct DriverGrabber {
     size: (u32, u32),
     next: usize,
     failures: u32,
+    failing_since: Option<Instant>,
 }
 
 impl DriverGrabber {
@@ -331,7 +333,7 @@ impl DriverGrabber {
                     let targets = surfaces(&device, size, BUFFERS)?;
                     drop(session);
                     let session = Session::open(&device, &targets)?;
-                    return Ok(Self { session, device, targets, pool, size, next: 0, failures: 0 });
+                    return Ok(Self { session, device, targets, pool, size, next: 0, failures: 0, failing_since: None });
                 }
                 Ok(_) => {}
                 Err(code) => last = code,
@@ -368,13 +370,18 @@ impl Grabber for DriverGrabber {
             Ok(info) => info,
             Err(code) => {
                 self.failures += 1;
+                let since = *self.failing_since.get_or_insert_with(Instant::now);
                 // Защищённое видео мелькает на долю секунды: из-за него не рвём отрезок сразу.
-                let patience = if code == PROTECTED { 60 } else { 10 };
-                let lost = code == INVALIDATED || self.failures > patience;
+                let lost = match code {
+                    INVALIDATED => true,
+                    PROTECTED => since.elapsed() > PROTECTED_BLINK,
+                    _ => self.failures > 10,
+                };
                 return if lost { Grab::Lost(describe(code)) } else { Grab::Skip };
             }
         };
         self.failures = 0;
+        self.failing_since = None;
         if info.must_recreate != 0 {
             return Grab::Lost("NvFBC просит начать заново".into());
         }

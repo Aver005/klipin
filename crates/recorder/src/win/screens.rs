@@ -19,7 +19,8 @@ impl Screen {
     pub fn find(index: Option<usize>) -> Result<Self, String> {
         let all = monitors();
         let picked = match index {
-            Some(i) => all.get(i),
+            // Выбранный монитор могли отключить: лучше писать главный, чем ничего.
+            Some(i) => all.get(i).or_else(|| all.iter().find(|m| m.primary)),
             None => all.iter().find(|m| m.primary),
         };
         let m = picked.ok_or("монитор не найден")?;

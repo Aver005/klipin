@@ -4,6 +4,8 @@
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -74,25 +76,33 @@ pub fn run(settings_path: PathBuf) -> Result<(), String> {
         true
     });
     listened.map_err(|e| e.message())?;
-    let watched = will.clone();
-    tray::run(Box::new(Desk { will, settings_path }), move |closer| start_keeping(watched, closer)).map_err(|e| {
+    let fallen = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<Closer>();
+    let keeper = {
+        let (will, fallen) = (will.clone(), fallen.clone());
+        std::thread::spawn(move || {
+            if let Err(why) = keep(&will, &fallen) {
+                log::write(&why);
+            }
+            if let Ok(closer) = rx.recv() {
+                closer.close();
+            }
+        })
+    };
+    let shown = tray::run(Box::new(Desk { will, fallen, settings_path }), |closer| {
+        let _ = tx.send(closer);
+    });
+    if let Err(e) = shown {
         // Без значка жить можно, без записи нет.
         log::write(&format!("значок не появился: {}", e.message()));
-        e.message()
-    })
-}
-
-fn start_keeping(will: Will, closer: Closer) {
-    std::thread::spawn(move || {
-        if let Err(why) = keep(&will) {
-            log::write(&why);
-        }
-        closer.close();
-    });
+        drop(tx);
+        let _ = keeper.join();
+    }
+    Ok(())
 }
 
 /// Держит запись живой, пока владелец не захочет выйти.
-fn keep(will: &Will) -> Result<(), String> {
+fn keep(will: &Will, fallen: &AtomicBool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let job = Job::new()?;
     let mut pause = FIRST_PAUSE;
@@ -111,16 +121,11 @@ fn keep(will: &Will) -> Result<(), String> {
             log::write(&format!("запись не закроется сама вместе со сторожем: {why}"));
         }
         let status = wait(&mut child, will).map_err(|e| e.to_string())?;
-        if status.success() {
-            // Остановили запись напрямую, без паузы: значит, уходим совсем.
-            if will.get() == Wish::Record {
-                return Ok(());
-            }
+        // Вышла по просьбе. Что дальше, решает желание владельца: он мог уже передумать.
+        if status.success() || status.code() == Some(RESTART_CODE as i32) {
             continue;
         }
-        if status.code() == Some(RESTART_CODE as i32) {
-            continue;
-        }
+        fallen.store(true, Ordering::Relaxed);
         if started.elapsed() > HEALTHY {
             pause = FIRST_PAUSE;
         }
@@ -134,38 +139,75 @@ fn keep(will: &Will) -> Result<(), String> {
 }
 
 /// Ждёт конца записи. Просьбу остановиться повторяет: только что запущенная запись
-/// ещё не слышит команд.
+/// ещё не слышит команд. Зависшую убивает.
 fn wait(child: &mut Child, will: &Will) -> std::io::Result<ExitStatus> {
     const LOOK: Duration = Duration::from_millis(300);
+    let mut patience = Patience::default();
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        if will.get() != Wish::Record {
+        let stopping = will.get() != Wish::Record;
+        if stopping {
             control::send("stop");
         }
+        if patience.is_over(stopping, status::read().map(|s| s.beat)) {
+            log::write("запись не отвечает, закрываю её силой");
+            child.kill()?;
+        }
         std::thread::sleep(LOOK);
+    }
+}
+
+/// Считает взгляды, а не время: пока комп спал, запись молчала законно.
+#[derive(Default)]
+struct Patience {
+    stopping: u32,
+    silent: u32,
+    beat: Option<u64>,
+}
+
+impl Patience {
+    /// Около 25 секунд: столько запись может дописывать последние клипы.
+    const STOP_LOOKS: u32 = 85;
+    /// Около 40 секунд: зависший поток видео запись успевает заметить сама.
+    const SILENT_LOOKS: u32 = 135;
+
+    fn is_over(&mut self, stopping: bool, beat: Option<u64>) -> bool {
+        self.stopping = if stopping { self.stopping + 1 } else { 0 };
+        // Доски ещё нет — запись только запускается, судить рано.
+        let alive = beat.is_none() || beat != self.beat;
+        self.silent = if alive { 0 } else { self.silent + 1 };
+        self.beat = beat;
+        self.stopping > Self::STOP_LOOKS || self.silent > Self::SILENT_LOOKS
     }
 }
 
 /// Показывает состояние записи и выполняет пункты меню.
 struct Desk {
     will: Will,
+    /// Запись хоть раз падала: пустая доска тогда не «запускается», а беда.
+    fallen: Arc<AtomicBool>,
     settings_path: PathBuf,
 }
 
 impl tray::Owner for Desk {
     fn face(&self) -> Face {
-        if self.will.get() == Wish::Pause {
-            return Face { mood: Mood::Paused, text: "Клипин на паузе".into() };
+        let face = |mood, text: String| Face { mood, text };
+        if self.will.get() != Wish::Record {
+            return face(Mood::Paused, "Клипин на паузе".into());
         }
         let Some(status) = status::read() else {
-            return Face { mood: Mood::Paused, text: "Клипин запускается".into() };
+            return if self.fallen.load(Ordering::Relaxed) {
+                face(Mood::Trouble, "Клипин: запись упала, поднимаю".into())
+            } else {
+                face(Mood::Starting, "Клипин запускается".into())
+            };
         };
         match (status.trouble, status.game) {
-            (Some(trouble), _) => Face { mood: Mood::Trouble, text: format!("Клипин: {trouble}") },
-            (None, Some(game)) => Face { mood: Mood::Fine, text: format!("Клипин пишет: {game}") },
-            (None, None) => Face { mood: Mood::Fine, text: "Клипин пишет рабочий стол".into() },
+            (Some(trouble), _) => face(Mood::Trouble, format!("Клипин: {trouble}")),
+            (None, Some(game)) => face(Mood::Fine, format!("Клипин пишет: {game}")),
+            (None, None) => face(Mood::Fine, "Клипин пишет рабочий стол".into()),
         }
     }
 
@@ -217,5 +259,27 @@ impl Job {
 
     fn adopt(&self, child: &Child) -> Result<(), String> {
         unsafe { AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle())) }.map_err(|e| e.message())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn looks(patience: &mut Patience, count: u32, stopping: bool, beat: impl Fn(u32) -> Option<u64>) -> bool {
+        (0..count).any(|i| patience.is_over(stopping, beat(i)))
+    }
+
+    #[test]
+    fn a_silent_recording_is_given_up_and_a_live_one_is_not() {
+        assert!(!looks(&mut Patience::default(), 1000, false, |i| Some(i as u64 / 3)));
+        assert!(!looks(&mut Patience::default(), 1000, false, |_| None));
+        assert!(looks(&mut Patience::default(), 200, false, |_| Some(7)));
+    }
+
+    #[test]
+    fn a_recording_that_does_not_stop_is_given_up() {
+        assert!(!looks(&mut Patience::default(), 80, true, |i| Some(i as u64)));
+        assert!(looks(&mut Patience::default(), 90, true, |i| Some(i as u64)));
     }
 }

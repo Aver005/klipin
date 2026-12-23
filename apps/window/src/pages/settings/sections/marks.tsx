@@ -22,7 +22,7 @@ export function Marks({ settings, onChange, onOpen }: SectionProps) {
       </Section>
       <Switch
         label="Убийства в CS2"
-        hint="Игра сама сообщает о них, и клип растягивается до начала серии. После включения перезапусти CS2."
+        hint="Игра сама сообщает о них, и клип растягивается до начала серии. После включения перезапусти CS2. Запись при переключении начнётся заново."
         checked={settings.cs2Kills}
         onChange={(cs2Kills) => onChange({ cs2Kills })}
       />

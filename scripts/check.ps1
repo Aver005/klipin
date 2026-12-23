@@ -150,6 +150,10 @@ try {
   Start-Sleep 3
   Assert ([bool](Get-RecordId)) 'после паузы запись идёт'
   & $klipin pause
+  & $klipin resume
+  Start-Sleep 5
+  Assert ([bool](Get-RecordId) -and -not $run.Process.HasExited) 'быстрые пауза и продолжение не закрыли программу'
+  & $klipin pause
   Start-Sleep 2
   Stop-Klipin $run
   Assert (-not (Get-Process klipin -ErrorAction SilentlyContinue)) 'остановился и с паузы'

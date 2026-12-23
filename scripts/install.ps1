@@ -6,12 +6,13 @@ $home_ = Join-Path $env:LOCALAPPDATA 'Klipin'
 $files = 'klipin.exe', 'klipin-window.exe'
 foreach ($file in $files) { if (-not (Test-Path "$build\$file")) { throw "Нет сборки ${file}: bun run build" } }
 
-$update = Test-Path "$home_\settings.json"
+$update = Test-Path "$folder\klipin.exe"
 if (Get-Process klipin -ErrorAction SilentlyContinue) {
   & "$build\klipin.exe" stop
-  Start-Sleep 2
+  # Клипин может дописывать последний клип, не торопим его.
+  Get-Process klipin -ErrorAction SilentlyContinue | Wait-Process -Timeout 25 -ErrorAction SilentlyContinue
 }
-Get-Process klipin, klipin-window -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process klipin, klipin-window -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru | Wait-Process -Timeout 5
 [void](New-Item -ItemType Directory -Force $folder)
 foreach ($file in $files) { Copy-Item "$build\$file" $folder -Force }
 

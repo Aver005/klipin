@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::audio::{AudioCapture, AudioEvent, Track};
 use super::clock;
 use super::control::{self, Command};
-use super::drafts;
+use super::drafts::{self, Shelf};
 use super::gsi;
 use super::keys::{self, Action, Key};
 use super::nvenc::Encoded;
@@ -88,7 +88,6 @@ pub fn run(settings_path: PathBuf, settings: Settings, home: &Path) -> Result<Fi
     } else if let Err(why) = gsi::remove_config() {
         log::write(&format!("файл в CS2 не убрался: {why}"));
     }
-    drafts::keep_tidy(clip_folders(&settings).map(|f| drafts::folder(&f)), settings.draft_days);
     let mut engine = Engine::new(settings_path, settings, tx);
     let finish = engine.run(&rx).unwrap_or_else(|why| {
         // Выходим сразу: поток, зависший в драйвере, не дождался бы никто, даже сторож.
@@ -122,6 +121,10 @@ fn clip_folders(settings: &Settings) -> [PathBuf; 2] {
     [settings.folder.clone(), Settings::default().folder]
 }
 
+fn draft_folders(settings: &Settings) -> Vec<PathBuf> {
+    clip_folders(settings).iter().map(|folder| drafts::folder(folder)).collect()
+}
+
 /// Опечатка в клавише не повод остаться без записи.
 fn key_or(wanted: &str, usual: &str) -> Option<Key> {
     let key = Key::parse(wanted).or_else(|why| {
@@ -141,6 +144,7 @@ struct Engine {
     settings: Settings,
     tx: Sender<Message>,
     board: Option<Board>,
+    shelf: Shelf,
     video: Video,
     _audio: Vec<AudioCapture>,
     scene: Scene,
@@ -211,6 +215,7 @@ impl Engine {
             streak_due: None,
             writing: 0,
             settings_path,
+            shelf: Shelf::keep_tidy(draft_folders(&settings), settings.draft_days),
             settings,
             tx,
             board: Board::create(),
@@ -267,12 +272,23 @@ impl Engine {
         sounds::set_volume(new.sound_volume);
         self.rules = rules(&new);
         self.history.set_spool(new.folder.clone());
+        self.shelf.change(draft_folders(&new), new.draft_days);
         self.settings = new;
         false
     }
 
     /// Остановка не должна съесть клип, который только что попросили.
     fn finish_writing(&mut self, rx: &Receiver<Message>) {
+        // Нажатие и последние кадры могли прийти сразу за просьбой остановиться.
+        for message in rx.try_iter() {
+            match message {
+                Message::Command(Command::Save) => drop(self.pressed.get_or_insert((Instant::now(), clock::now()))),
+                Message::Video(event) => self.on_video(event),
+                Message::Audio(track, event) => self.on_audio(track, event),
+                Message::Written { result, draft } => self.on_written(result, draft),
+                Message::Command(_) | Message::Kill(..) => {}
+            }
+        }
         self.save();
         self.draft_marked("останавливаюсь");
         self.draft_streak();
@@ -517,12 +533,13 @@ fn write_anywhere(job: &Job, part: Option<usize>, clip: &Clip, formats: &[AudioF
 /// Раз в секунду обновляет состояние для окна и значка в трее.
 struct Pulse {
     at: Instant,
+    beat: u64,
     encoded: u64,
 }
 
 impl Pulse {
     fn new() -> Self {
-        Self { at: Instant::now(), encoded: 0 }
+        Self { at: Instant::now(), beat: 0, encoded: 0 }
     }
 
     fn tick(&mut self, engine: &Engine) {
@@ -531,6 +548,7 @@ impl Pulse {
         let Some(board) = engine.board.as_ref().filter(|_| passed >= EVERY) else { return };
         let encoded = engine.video.control.encoded.load(Ordering::Relaxed);
         board.write(&Status {
+            beat: self.beat,
             width: engine.size.0,
             height: engine.size.1,
             fps: ((encoded - self.encoded) as f64 / passed.as_secs_f64()).round() as u32,
@@ -541,7 +559,7 @@ impl Pulse {
             marked: engine.marks.last_manual().is_some(),
             trouble: engine.alerts.first().map(String::from),
         });
-        *self = Self { at: Instant::now(), encoded };
+        *self = Self { at: Instant::now(), beat: self.beat + 1, encoded };
     }
 }
 

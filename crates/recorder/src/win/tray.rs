@@ -21,6 +21,7 @@ const LOOK_MS: u32 = 1000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mood {
     Fine,
+    Starting,
     Paused,
     Trouble,
 }
@@ -117,7 +118,7 @@ fn refresh(window: HWND, again: bool) {
         data.uCallbackMessage = CLICK;
         data.hIcon = tray.icons[match face.mood {
             Mood::Fine => 0,
-            Mood::Paused => 1,
+            Mood::Paused | Mood::Starting => 1,
             Mood::Trouble => 2,
         }];
         let limit = data.szTip.len() - 1;
@@ -189,8 +190,9 @@ fn ask(window: HWND) -> Option<Choice> {
         };
         line(&face.text, 0, true);
         split();
-        item(Choice::Save, paused);
-        item(Choice::Mark, paused);
+        let silent = paused || face.mood == Mood::Starting;
+        item(Choice::Save, silent);
+        item(Choice::Mark, silent);
         split();
         item(Choice::Folder, false);
         item(Choice::Settings, false);

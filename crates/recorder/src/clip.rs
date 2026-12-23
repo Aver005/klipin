@@ -52,11 +52,19 @@ impl Naming {
     }
 }
 
+/// Имена, которые Windows с древних времён считает устройствами.
+const DEVICES: [&str; 6] = ["con", "prn", "aux", "nul", "com", "lpt"];
+
 fn safe_name(name: &str) -> String {
     let kept: String = name.chars().filter(|c| !c.is_control() && !r#"<>:"/\|?*®™©"#.contains(*c)).take(120).collect();
     let trimmed = kept.trim().trim_end_matches('.').trim_end();
     if trimmed.is_empty() {
-        NAMELESS.into()
+        return NAMELESS.into();
+    }
+    let base = trimmed.split('.').next().unwrap_or_default().trim_end().to_lowercase();
+    let is_device = DEVICES.contains(&base.trim_end_matches(|c: char| c.is_ascii_digit()));
+    if is_device {
+        format!("_{trimmed}")
     } else {
         trimmed.into()
     }
@@ -139,6 +147,8 @@ mod tests {
         assert_eq!(path, Path::new("E:/Videos/Tom The Game/Tom The Game 2026.12.24 - 01.22.33.mp4"));
         assert_eq!(safe_name(" .. "), "Desktop");
         assert_eq!(safe_name("Игра."), "Игра");
+        assert_eq!((safe_name("NUL"), safe_name("com1.x")), ("_NUL".into(), "_com1.x".into()));
+        assert_eq!(safe_name("Control"), "Control");
     }
 
     #[test]
