@@ -1,13 +1,13 @@
 //! Muxes real encoder output (the fixtures, made by ffmpeg's libx264, libx265, libaom and AAC
-//! encoders) with rbuf's MP4 writer and has ffprobe and ffmpeg check the result: codec, size,
+//! encoders) with klipin's MP4 writer and has ffprobe and ffmpeg check the result: codec, size,
 //! frame count, duration, keyframes, audio, and a full decode without errors. Skipped when
 //! ffprobe is not on PATH.
 
 use std::io::Cursor;
 use std::process::Command;
 
-use rbuf::mp4::{Mp4Writer, TrackKind, TrackSpec, VideoCodec};
-use rbuf::{aac, av1, nal};
+use klipin_recorder::mp4::{Mp4Writer, TrackKind, TrackSpec, VideoCodec};
+use klipin_recorder::{aac, av1, nal};
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()

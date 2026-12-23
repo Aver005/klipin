@@ -57,8 +57,8 @@ impl Gpu {
                 &a,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                // No driver worker thread: rbuf issues a handful of calls per frame, and NVIDIA's
-                // worker spins waiting for them. Measured (xperf): rbuf's CPU time under NvFBC went
+                // No driver worker thread: klipin issues a handful of calls per frame, and NVIDIA's
+                // worker spins waiting for them. Measured (xperf): klipin's CPU time under NvFBC went
                 // from 6 to 8% of one logical CPU to 4 to 5% with this flag.
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT
                     | D3D11_CREATE_DEVICE_VIDEO_SUPPORT

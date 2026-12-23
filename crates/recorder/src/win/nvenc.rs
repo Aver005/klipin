@@ -1,11 +1,11 @@
 //! NVENC driven directly through NVIDIA's Video Codec SDK interface (`nvEncodeAPI64.dll`, which
-//! the display driver installs), instead of through Media Foundation's wrapper around it. rbuf uses
+//! the display driver installs), instead of through Media Foundation's wrapper around it. klipin uses
 //! it where it matters most: NvFBC writes NV12 straight into surfaces NVENC has registered, so a
 //! frame goes from the display to the encoder with one GPU pass and a handful of calls on the CPU.
 //!
 //! The SDK's structures are large, versioned and mostly reserved space, with unions and bitfields.
 //! Rather than mirror them field by field, each one is a zeroed, 8-byte aligned buffer of the SDK's
-//! size, and rbuf writes the fields it uses at their offsets. The sizes, offsets and bit positions
+//! size, and klipin writes the fields it uses at their offsets. The sizes, offsets and bit positions
 //! below were printed from `nvEncodeAPI.h` 13.1 by `scripts/nvenc_layout.c`.
 //!
 //! Encoding is asynchronous: every picture goes into a slot (its input surface and its output
@@ -234,7 +234,7 @@ impl Blob {
 type Status = i32;
 type Enc = *mut c_void;
 
-/// The entry points rbuf uses, from `NV_ENCODE_API_FUNCTION_LIST`.
+/// The entry points klipin uses, from `NV_ENCODE_API_FUNCTION_LIST`.
 #[derive(Clone, Copy)]
 struct Api {
     initialize: unsafe extern "system" fn(Enc, *mut c_void) -> Status,
@@ -525,7 +525,7 @@ impl Drop for Nvenc {
 fn drain(s: &Session, pending: Receiver<Pending>, free: Sender<usize>, out: Sender<Encoded>) {
     while let Ok(p) = pending.recv() {
         if unsafe { WaitForSingleObject(s.events[p.slot], 2000) } != WAIT_OBJECT_0 {
-            eprintln!("rbuf: NVENC did not finish a picture in 2 s");
+            eprintln!("klipin: NVENC did not finish a picture in 2 s");
         }
         let mut l = Blob::new(LOCK_SIZE, LOCK_VER);
         l.ptr(LOCK_BITSTREAM, s.bitstreams[p.slot]);
@@ -538,7 +538,7 @@ fn drain(s: &Session, pending: Receiver<Pending>, free: Sender<usize>, out: Send
             unsafe { (s.api.unlock)(s.enc, s.bitstreams[p.slot]) };
             Some(Encoded { data, pts, key: kind == PIC_TYPE_IDR || kind == PIC_TYPE_I })
         } else {
-            eprintln!("rbuf: {}", s.error("reading a picture", r));
+            eprintln!("klipin: {}", s.error("reading a picture", r));
             None
         };
         unsafe { (s.api.unmap)(s.enc, p.mapped as *mut c_void) };
@@ -551,7 +551,7 @@ fn drain(s: &Session, pending: Receiver<Pending>, free: Sender<usize>, out: Send
     }
 }
 
-/// Initializes the encoder from preset P4 with rbuf's settings on top.
+/// Initializes the encoder from preset P4 with klipin's settings on top.
 fn configure(s: &Session, set: &Settings, matrix: Matrix) -> Result<(), String> {
     let (codec, profile) = match set.codec {
         VideoCodec::H264 => (CODEC_H264, PROFILE_H264_HIGH),

@@ -3,7 +3,7 @@
 //!
 //! * colours: record the `patches` example window with each codec and compare decoded pixels with
 //!   the colours it draws, once captured as a window and once as the screen through NvFBC;
-//! * replay: run a replay buffer, save it with `rbuf save`, stop it with `rbuf stop`, and check
+//! * replay: run a replay buffer, save it with `klipin save`, stop it with `klipin stop`, and check
 //!   the clip's length, first frame and decode.
 
 #![cfg(windows)]
@@ -25,15 +25,15 @@ fn ready() -> bool {
         eprintln!("SKIPPED: ffmpeg not found");
         return false;
     }
-    if rbuf::win::encoder::list().is_empty() {
+    if klipin_recorder::win::encoder::list().is_empty() {
         eprintln!("SKIPPED: no hardware encoder");
         return false;
     }
     true
 }
 
-fn rbuf(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_rbuf")).args(args).output().unwrap()
+fn klipin(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_klipin")).args(args).output().unwrap()
 }
 
 /// Records the `patches` window (`screen`: the whole primary screen through NvFBC, else the window
@@ -57,7 +57,7 @@ fn check_patches(screen: bool) {
         } else {
             args.extend(["-w", target.as_str()]);
         }
-        let r = rbuf(&args);
+        let r = klipin(&args);
         let _ = win.kill();
         let _ = win.wait();
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
@@ -103,7 +103,7 @@ fn colours_survive_nvfbc_capture() {
     if !ready() {
         return;
     }
-    if !rbuf::win::nvfbc::probe().iter().any(|l| l.contains("to Direct3D 9, display 0, with key: ok")) {
+    if !klipin_recorder::win::nvfbc::probe().iter().any(|l| l.contains("to Direct3D 9, display 0, with key: ok")) {
         eprintln!("SKIPPED: NvFBC is not available");
         return;
     }
@@ -116,19 +116,19 @@ fn replay_buffer_saves_the_last_seconds_from_a_keyframe() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let buf = Command::new(env!("CARGO_BIN_EXE_rbuf"))
+    let buf = Command::new(env!("CARGO_BIN_EXE_klipin"))
         .args(["-w", "screen", "-r", "4", "-a", "default_output", "-o", dir.path().to_str().unwrap()])
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     std::thread::sleep(Duration::from_secs(7));
-    assert!(rbuf(&["save"]).status.success());
+    assert!(klipin(&["save"]).status.success());
     std::thread::sleep(Duration::from_secs(2));
-    assert!(rbuf(&["stop"]).status.success());
+    assert!(klipin(&["stop"]).status.success());
     let out = buf.wait_with_output().unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
-    assert!(log.contains("rbuf: saved"), "{log}");
+    assert!(log.contains("klipin: saved"), "{log}");
     let clips: Vec<PathBuf> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().path()).collect();
     assert_eq!(clips.len(), 1, "{clips:?}");
     let clip = &clips[0];
@@ -164,6 +164,6 @@ fn replay_buffer_saves_the_last_seconds_from_a_keyframe() {
     assert!(String::from_utf8_lossy(&first.stdout).starts_with('K'), "the clip starts on a keyframe");
     let dec = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(clip).args(["-f", "null", "-"]).output().unwrap();
     assert!(dec.status.success() && dec.stderr.is_empty(), "{}", String::from_utf8_lossy(&dec.stderr));
-    // `rbuf save` with nothing running says so.
-    assert!(!rbuf(&["save"]).status.success());
+    // `klipin save` with nothing running says so.
+    assert!(!klipin(&["save"]).status.success());
 }

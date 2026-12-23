@@ -259,7 +259,7 @@ impl Capture {
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => std::thread::sleep(std::time::Duration::from_millis(1)),
                         Err(e) => {
-                            eprintln!("rbuf: desktop duplication stopped: {e}");
+                            eprintln!("klipin: desktop duplication stopped: {e}");
                             break;
                         }
                     }

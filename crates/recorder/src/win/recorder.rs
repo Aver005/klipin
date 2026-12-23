@@ -179,7 +179,7 @@ fn resolve_target(w: &Window) -> Result<Target, String> {
         Window::Screen(i) => {
             if let Some(i) = i {
                 if *i >= capture::monitors().len() {
-                    return Err(format!("there is no screen {i} (see rbuf --list-capture-options)"));
+                    return Err(format!("there is no screen {i} (see klipin --list-capture-options)"));
                 }
             }
             Target::Monitor(*i)
@@ -194,7 +194,7 @@ fn resolve_target(w: &Window) -> Result<Target, String> {
             let want = t.to_ascii_lowercase();
             let found = capture::windows().into_iter().find(|(_, title)| title.to_ascii_lowercase().contains(&want));
             Target::Window(
-                found.ok_or_else(|| format!("no visible window has `{t}` in its title (see rbuf --list-capture-options)"))?.0,
+                found.ok_or_else(|| format!("no visible window has `{t}` in its title (see klipin --list-capture-options)"))?.0,
             )
         }
     })
@@ -238,7 +238,7 @@ fn start_capture(
                 match Capture::start(gpu, target, Method::Nvfbc, fps, cursor) {
                     Ok(c) => return Ok((c, Method::Nvfbc)),
                     Err(x) if matches!(target, Target::Process(_)) => return Err(e(x)),
-                    Err(x) => eprintln!("rbuf: NvFBC unavailable ({}), using Windows Graphics Capture", x.message()),
+                    Err(x) => eprintln!("klipin: NvFBC unavailable ({}), using Windows Graphics Capture", x.message()),
                 }
             }
             Method::Wgc
@@ -321,7 +321,7 @@ fn start_video(
         args::CaptureMethod::Nvfbc => true,
         _ => false,
     };
-    if nvfbc && std::env::var_os("RBUF_GENERAL_PATH").is_none() {
+    if nvfbc && std::env::var_os("KLIPIN_GENERAL_PATH").is_none() {
         let started = capture::nvfbc_source(target).map_err(e).and_then(|(source, vblank)| {
             let o2 = o.clone();
             NvfbcEncoder::start(
@@ -347,7 +347,7 @@ fn start_video(
             }
             // NvFBC itself is missing or busy: the general path tries it again and says so.
             Err(x) if !x.contains("NVENC") && !x.contains("NV12") => {}
-            Err(x) => eprintln!("rbuf: NvFBC straight to NVENC failed ({x}); using the general path"),
+            Err(x) => eprintln!("klipin: NvFBC straight to NVENC failed ({x}); using the general path"),
         }
     }
 
@@ -457,7 +457,7 @@ fn start_video(
     Ok((Pipeline::General { cap, pacer, encoder }, method, (w, h), enc_name))
 }
 
-/// NvFBC's grabs and rbuf's encoding are a few small GPU jobs per frame. Under a game that keeps
+/// NvFBC's grabs and klipin's encoding are a few small GPU jobs per frame. Under a game that keeps
 /// the GPU busy with long frames they wait behind it at normal priority: measured with a 245 fps
 /// full-screen game, the encoder then got 1 to 6 frames a second. At the realtime scheduling class
 /// all 60 arrive and the game's rate does not change. Windows Graphics Capture does not need it
@@ -465,7 +465,7 @@ fn start_video(
 fn raise_priority() {
     if let Err(status) = super::d3d::raise_gpu_priority() {
         eprintln!(
-            "rbuf: could not raise the GPU scheduling priority (0x{status:08x}); a GPU-bound game may starve the recording"
+            "klipin: could not raise the GPU scheduling priority (0x{status:08x}); a GPU-bound game may starve the recording"
         );
     }
 }
@@ -596,7 +596,7 @@ pub fn run(o: Options) -> Result<(), String> {
         Target::Process(pid) => format!("process {pid}"),
     };
     eprintln!(
-        "rbuf: {what} at {w}x{h} via {}, {} fps {}, {} on {enc_name}, {:.1} Mbit/s {}",
+        "klipin: {what} at {w}x{h} via {}, {} fps {}, {} on {enc_name}, {:.1} Mbit/s {}",
         match method {
             Method::Nvfbc => "NvFBC",
             Method::Wgc => "Windows Graphics Capture",
@@ -613,16 +613,16 @@ pub fn run(o: Options) -> Result<(), String> {
         }
     );
     if !sources.is_empty() {
-        eprintln!("rbuf: audio tracks: {}", sources.iter().map(|s| s.label()).collect::<Vec<_>>().join(", "));
+        eprintln!("klipin: audio tracks: {}", sources.iter().map(|s| s.label()).collect::<Vec<_>>().join(", "));
     }
     match (&o.replay, &recording) {
         (Some(r), _) => eprintln!(
-            "rbuf: replay buffer of {r} s; {} saves to {}, {} starts and stops a recording, Ctrl+C quits (or rbuf save/record/stop)",
+            "klipin: replay buffer of {r} s; {} saves to {}, {} starts and stops a recording, Ctrl+C quits (or klipin save/record/stop)",
             o.hotkey_save,
             out_dir.display(),
             o.hotkey_record
         ),
-        (None, Some(rec)) => eprintln!("rbuf: recording to {}; Ctrl+C or rbuf stop ends it", rec.path.display()),
+        (None, Some(rec)) => eprintln!("klipin: recording to {}; Ctrl+C or klipin stop ends it", rec.path.display()),
         _ => {}
     }
 
@@ -646,7 +646,7 @@ pub fn run(o: Options) -> Result<(), String> {
                     }
                     if let Some(rec) = recording.as_mut() {
                         if let Err(x) = rec.write(0, &p) {
-                            eprintln!("rbuf: recording failed: {x}");
+                            eprintln!("klipin: recording failed: {x}");
                             recording = None;
                         }
                     }
@@ -664,7 +664,7 @@ pub fn run(o: Options) -> Result<(), String> {
             Some(Msg::Cmd(Cmd::Save)) => {
                 if let (Some(r), Some(secs)) = (ring.as_ref(), o.replay) {
                     if video.config().is_none() {
-                        eprintln!("rbuf: nothing to save yet");
+                        eprintln!("klipin: nothing to save yet");
                         continue;
                     }
                     let snap = r.snapshot(secs as i64 * 10_000_000);
@@ -682,7 +682,7 @@ pub fn run(o: Options) -> Result<(), String> {
                         let _ = t.send(Msg::Saved(r));
                     });
                 } else {
-                    eprintln!("rbuf: not running as a replay buffer (start with -r SECONDS)");
+                    eprintln!("klipin: not running as a replay buffer (start with -r SECONDS)");
                 }
             }
             Some(Msg::Cmd(Cmd::ToggleRecord)) => {
@@ -692,19 +692,19 @@ pub fn run(o: Options) -> Result<(), String> {
                 match recording.take() {
                     Some(rec) => match rec.finish(video.config(), frame_ticks) {
                         Ok((p, d, s)) => {
-                            eprintln!("rbuf: recorded {d:.1} s, {}: {}", size(s), p.display())
+                            eprintln!("klipin: recorded {d:.1} s, {}: {}", size(s), p.display())
                         }
-                        Err(x) => eprintln!("rbuf: recording failed: {x}"),
+                        Err(x) => eprintln!("klipin: recording failed: {x}"),
                     },
                     None => {
                         let path = unique(&out_dir, "Recording");
                         match Recording::new(path, specs(&video)) {
                             Ok(r) => {
                                 force_key.store(true, Ordering::Relaxed);
-                                eprintln!("rbuf: recording to {}", r.path.display());
+                                eprintln!("klipin: recording to {}", r.path.display());
                                 recording = Some(r);
                             }
-                            Err(x) => eprintln!("rbuf: cannot record: {x}"),
+                            Err(x) => eprintln!("klipin: cannot record: {x}"),
                         }
                     }
                 }
@@ -713,8 +713,8 @@ pub fn run(o: Options) -> Result<(), String> {
             Some(Msg::Saved(r)) => {
                 saving -= 1;
                 match r {
-                    Ok((p, d, s, ms)) => eprintln!("rbuf: saved {d:.1} s, {} in {ms} ms: {}", size(s), p.display()),
-                    Err(x) => eprintln!("rbuf: saving failed: {x}"),
+                    Ok((p, d, s, ms)) => eprintln!("klipin: saved {d:.1} s, {} in {ms} ms: {}", size(s), p.display()),
+                    Err(x) => eprintln!("klipin: saving failed: {x}"),
                 }
             }
             None => {}
@@ -729,7 +729,7 @@ pub fn run(o: Options) -> Result<(), String> {
                 .map(|r| format!(", buffer {:.1} s {:.0} MB", r.held_ticks() as f64 / 1e7, r.bytes() as f64 / 1e6))
                 .unwrap_or_default();
             eprintln!(
-                "rbuf: {:.0} fps encoded ({} repeated, {} dropped){held}",
+                "klipin: {:.0} fps encoded ({} repeated, {} dropped){held}",
                 (s[0] - last_stats[0]) as f64 / last_report.elapsed().as_secs_f64(),
                 s[1] - last_stats[1],
                 s[2] - last_stats[2]
@@ -761,8 +761,8 @@ pub fn run(o: Options) -> Result<(), String> {
             Msg::Saved(r) => {
                 saving = saving.saturating_sub(1);
                 match r {
-                    Ok((p, d, s, ms)) => eprintln!("rbuf: saved {d:.1} s, {} in {ms} ms: {}", size(s), p.display()),
-                    Err(x) => eprintln!("rbuf: saving failed: {x}"),
+                    Ok((p, d, s, ms)) => eprintln!("klipin: saved {d:.1} s, {} in {ms} ms: {}", size(s), p.display()),
+                    Err(x) => eprintln!("klipin: saving failed: {x}"),
                 }
             }
             Msg::Cmd(_) => {}
@@ -773,13 +773,13 @@ pub fn run(o: Options) -> Result<(), String> {
     }
     if let Some(rec) = recording.take() {
         match rec.finish(video.config(), frame_ticks) {
-            Ok((p, d, s)) => eprintln!("rbuf: recorded {d:.1} s, {}: {}", size(s), p.display()),
+            Ok((p, d, s)) => eprintln!("klipin: recorded {d:.1} s, {}: {}", size(s), p.display()),
             Err(x) => return Err(format!("recording failed: {x}")),
         }
     }
     let s: Vec<u64> = stats.iter().map(|x| x.load(Ordering::Relaxed)).collect();
     if o.verbose {
-        eprintln!("rbuf: {} frames encoded, {} repeated, {} dropped", s[0], s[1], s[2]);
+        eprintln!("klipin: {} frames encoded, {} repeated, {} dropped", s[0], s[1], s[2]);
     }
     enc_result
 }

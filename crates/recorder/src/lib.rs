@@ -1,4 +1,4 @@
-//! `rbuf`: a replay buffer and screen recorder for Windows. The platform-independent parts (the
+//! `klipin`: a replay buffer and screen recorder for Windows. The platform-independent parts (the
 //! MP4 muxer, bitstream parsing and the packet ring) live here and are unit tested; the capture,
 //! conversion, encoding and audio code is in the Windows-only modules.
 

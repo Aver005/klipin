@@ -1,5 +1,5 @@
-//! How a running `rbuf` is told what to do: global hotkeys (ShadowPlay's Alt+F10 to save, Alt+F9
-//! to record), `rbuf save` / `rbuf record` / `rbuf stop` from another terminal (named events), and
+//! How a running `klipin` is told what to do: global hotkeys (ShadowPlay's Alt+F10 to save, Alt+F9
+//! to record), `klipin save` / `klipin record` / `klipin stop` from another terminal (named events), and
 //! Ctrl+C.
 
 use std::sync::mpsc::Sender;
@@ -24,7 +24,7 @@ pub enum Cmd {
 pub const ACTIONS: [(&str, Cmd); 3] = [("save", Cmd::Save), ("record", Cmd::ToggleRecord), ("stop", Cmd::Stop)];
 
 fn event_name(action: &str) -> HSTRING {
-    HSTRING::from(format!("Local\\rbuf-{action}"))
+    HSTRING::from(format!("Local\\klipin-{action}"))
 }
 
 /// Signals a running instance. Returns false when none is running.
@@ -44,7 +44,7 @@ pub fn signal(action: &str) -> bool {
 struct Handles(Vec<HANDLE>);
 unsafe impl Send for Handles {}
 
-/// Listens for `rbuf save|record|stop` from other processes.
+/// Listens for `klipin save|record|stop` from other processes.
 pub fn listen_events(tx: Sender<Cmd>) -> Result<()> {
     let mut hs = Vec::new();
     for (name, _) in ACTIONS {
@@ -75,7 +75,7 @@ pub fn listen_hotkeys(keys: Vec<((u32, u32), Cmd, String)>, tx: Sender<Cmd>) {
                 ids.push((id, *cmd));
             } else {
                 eprintln!(
-                    "rbuf: hotkey {label} is taken by another program; use `rbuf {}` instead",
+                    "klipin: hotkey {label} is taken by another program; use `klipin {}` instead",
                     if *cmd == Cmd::Save { "save" } else { "record" }
                 );
             }

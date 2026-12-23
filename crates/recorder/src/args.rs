@@ -315,7 +315,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
             "-gpu" => o.adapter = Some(num(val()?, "-gpu")?),
             "-v" => o.verbose = yes_no(val()?, "-v")?,
-            other => return Err(format!("unknown option `{other}` (see rbuf -h)")),
+            other => return Err(format!("unknown option `{other}` (see klipin -h)")),
         }
     }
     if o.replay.is_none() && o.output.is_none() {

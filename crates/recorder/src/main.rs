@@ -1,16 +1,16 @@
 use std::process::ExitCode;
 
-use rbuf::args::{self, Command};
+use klipin_recorder::args::{self, Command};
 
 const HELP: &str = "\
-rbuf: a replay buffer and screen recorder for Windows
+klipin: a replay buffer and screen recorder for Windows
 
 usage:
-  rbuf -w screen -f 60 -a default_output -r 60 -o FOLDER     replay buffer: keep the last 60 s, save with Ctrl+Alt+F10
-  rbuf -w screen -f 60 -a default_output -o FILE.mp4          record until Ctrl+C (or -t SECONDS)
-  rbuf save | record | stop                                   control a running replay buffer
-  rbuf --list-capture-options | --list-application-audio | --list-encoders
-  rbuf --nvfbc-status | --nvfbc-enable | --nvfbc-disable           NvFBC state (enable/disable need administrator)
+  klipin -w screen -f 60 -a default_output -r 60 -o FOLDER     replay buffer: keep the last 60 s, save with Ctrl+Alt+F10
+  klipin -w screen -f 60 -a default_output -o FILE.mp4          record until Ctrl+C (or -t SECONDS)
+  klipin save | record | stop                                   control a running replay buffer
+  klipin --list-capture-options | --list-application-audio | --list-encoders
+  klipin --nvfbc-status | --nvfbc-enable | --nvfbc-disable           NvFBC state (enable/disable need administrator)
 
 options (as in gpu-screen-recorder):
   -w screen|screen:N|focused|window:TITLE|hwnd:0xHANDLE|process:NAME|PID
@@ -21,7 +21,7 @@ options (as in gpu-screen-recorder):
   -bm cbr|vbr|qp     bitrate mode (default vbr)
   -q PRESET|NUMBER   low, medium, high, very_high (default), ultra; or kbit/s (cbr, vbr) or 0-100 (qp)
   -a SOURCE          an audio track: default_output, default_input, app:NAME or app:PID; repeat for more tracks
-  -r SECONDS         replay buffer length; without it rbuf records to -o FILE
+  -r SECONDS         replay buffer length; without it klipin records to -o FILE
   -o PATH            output file (recording) or folder (replay; default: your Videos folder)
   -s WxH             output size (default: the captured size)
   -c mp4             container (only mp4)
@@ -44,12 +44,12 @@ fn main() -> ExitCode {
         Ok(cmd) => match run(cmd) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("rbuf: {e}");
+                eprintln!("klipin: {e}");
                 ExitCode::from(1)
             }
         },
         Err(e) => {
-            eprintln!("rbuf: {e}");
+            eprintln!("klipin: {e}");
             ExitCode::from(2)
         }
     }
@@ -57,15 +57,16 @@ fn main() -> ExitCode {
 
 #[cfg(not(windows))]
 fn run(_: Command) -> Result<(), String> {
-    Err("rbuf runs on Windows only".into())
+    Err("klipin runs on Windows only".into())
 }
 
 #[cfg(windows)]
 fn run(cmd: Command) -> Result<(), String> {
-    use rbuf::win::{audio, capture, control, d3d, encoder, recorder};
+    use klipin_recorder::win::{audio, capture, control, d3d, dpi, encoder, recorder};
+    dpi::use_real_pixels().map_err(|e| format!("DPI: {}", e.message()))?;
     match cmd {
         Command::Help => print!("{HELP}"),
-        Command::Version => println!("rbuf {}", env!("CARGO_PKG_VERSION")),
+        Command::Version => println!("klipin {}", env!("CARGO_PKG_VERSION")),
         Command::Control(action) => {
             if !control::signal(action) {
                 return Err("no replay buffer is running".into());
@@ -108,12 +109,12 @@ fn run(cmd: Command) -> Result<(), String> {
             }
         }
         Command::NvfbcStatus => {
-            for line in rbuf::win::nvfbc::probe() {
+            for line in klipin_recorder::win::nvfbc::probe() {
                 println!("{line}");
             }
         }
         Command::NvfbcEnable(on) => {
-            rbuf::win::nvfbc::enable(on).map_err(|e| format!("{e} (run as administrator)"))?;
+            klipin_recorder::win::nvfbc::enable(on).map_err(|e| format!("{e} (run as administrator)"))?;
             println!("NvFBC {} in the driver", if on { "enabled" } else { "disabled" });
         }
         Command::Run(o) => recorder::run(o)?,

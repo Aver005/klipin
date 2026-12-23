@@ -135,7 +135,7 @@ fn set_api(api: &ICodecAPI, key: &GUID, v: u32) -> bool {
 }
 
 fn debug_size(t: &IMFTransform, when: &str) {
-    if std::env::var_os("RBUF_DEBUG").is_none() {
+    if std::env::var_os("KLIPIN_DEBUG").is_none() {
         return;
     }
     unsafe {
@@ -143,7 +143,7 @@ fn debug_size(t: &IMFTransform, when: &str) {
         let i = t.GetInputCurrentType(0).and_then(|m| m.GetUINT64(&MF_MT_FRAME_SIZE));
         let f =
             |r: Result<u64>| r.map(|v| format!("{}x{}", v >> 32, v & 0xffff_ffff)).unwrap_or_else(|e| e.message().to_string());
-        eprintln!("rbuf debug {when}: output {}, input {}", f(o), f(i));
+        eprintln!("klipin debug {when}: output {}, input {}", f(o), f(i));
     }
 }
 

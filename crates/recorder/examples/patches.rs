@@ -1,4 +1,4 @@
-//! A window of eight large colour patches, for checking rbuf's colour conversion end to end:
+//! A window of eight large colour patches, for checking klipin's colour conversion end to end:
 //! record it, decode a frame, and compare the pixels with the colours drawn here.
 //!
 //! ```text
@@ -45,7 +45,7 @@ fn main() {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: inst.into(),
-            lpszClassName: w!("rbuf-patches"),
+            lpszClassName: w!("klipin-patches"),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -54,8 +54,8 @@ fn main() {
         let _ = AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, false);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("rbuf-patches"),
-            w!("rbuf patches"),
+            w!("klipin-patches"),
+            w!("klipin patches"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             60,
             60,

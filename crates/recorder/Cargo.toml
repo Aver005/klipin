@@ -1,15 +1,15 @@
 [package]
-name = "rbuf"
-version = "0.4.0"
+name = "klipin-recorder"
+version = "0.1.0"
 edition = "2021"
-description = "A ShadowPlay-style replay buffer and screen recorder for Windows: NvFBC straight into NVENC, Windows Graphics Capture, hardware H.264, HEVC and AV1, per-process audio tracks, own MP4 muxer."
-license = "MIT"
+description = "Теневая запись экрана и звука для Windows: кадр из драйвера NVIDIA сразу в кодировщик."
+license-file = "LICENSE-rbuf"
 
 [lib]
-name = "rbuf"
+name = "klipin_recorder"
 
 [[bin]]
-name = "rbuf"
+name = "klipin"
 path = "src/main.rs"
 
 [dependencies]
@@ -53,6 +53,7 @@ features = [
   "Win32_System_WinRT",
   "Win32_System_WinRT_Direct3D11",
   "Win32_System_WinRT_Graphics_Capture",
+  "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ]

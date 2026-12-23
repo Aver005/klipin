@@ -332,7 +332,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
                 v.extend_from_slice(&0u32.to_be_bytes());
                 v.extend_from_slice(&1u16.to_be_bytes()); // frame_count
                 let mut name = [0u8; 32];
-                let label = b"rbuf";
+                let label = b"klipin";
                 name[0] = label.len() as u8;
                 name[1..1 + label.len()].copy_from_slice(label);
                 v.extend_from_slice(&name);

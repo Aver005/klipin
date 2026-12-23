@@ -1,5 +1,5 @@
 //! Audio/video sync check: once a second the window turns white for 100 ms and a click plays,
-//! both started in the same instant. Record it with rbuf, then compare when the flash and the
+//! both started in the same instant. Record it with klipin, then compare when the flash and the
 //! click appear in the file (`scripts/sync.py`). The difference includes Windows' audio output
 //! latency and the display's, as a viewer of a real recording would see it.
 //!
@@ -63,7 +63,7 @@ fn main() {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: inst.into(),
-            lpszClassName: w!("rbuf-sync"),
+            lpszClassName: w!("klipin-sync"),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -71,8 +71,8 @@ fn main() {
         let _ = AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, false);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("rbuf-sync"),
-            w!("rbuf sync"),
+            w!("klipin-sync"),
+            w!("klipin sync"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             80,
             80,

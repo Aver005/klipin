@@ -1,26 +1,26 @@
 //! NVIDIA Frame Buffer Capture (NvFBC), the capture path ShadowPlay is built on: the driver copies
 //! the display's frame buffer, or the frames one process presents, into surfaces of the caller's
-//! Direct3D 9 device, with no Desktop Window Manager or DXGI involvement. rbuf's surfaces are
+//! Direct3D 9 device, with no Desktop Window Manager or DXGI involvement. klipin's surfaces are
 //! Direct3D 11 textures shared with that device, so a grabbed frame is already where the rest of
-//! rbuf (the NV12 conversion and the encoder) reads it. The picture never leaves GPU memory.
+//! klipin (the NV12 conversion and the encoder) reads it. The picture never leaves GPU memory.
 //!
 //! The driver ships NvFBC as `NvFBC64.dll` (the Windows API of NVIDIA Capture SDK 7, structure
 //! version 0x70). On GeForce cards `NvFBC_CreateEx` refuses unless the caller passes a
 //! private-data key; the key below is the one NVIDIA's own GeForce software sends, as documented
-//! by the open source nvidia-patch project. Nothing is patched or injected: rbuf calls the
+//! by the open source nvidia-patch project. Nothing is patched or injected: klipin calls the
 //! driver's DLL like any NvFBC application, it just includes the key.
 //!
 //! Two things here are not in the public SDK and were read out of NvFBC64.dll (its log strings
 //! name the fields; the checks in its code give the offsets): the per-process ("PID") capture
 //! mode, and the v3 layout of the Direct3D 9 interface's setup parameters, the interface
-//! ShadowPlay uses. The CUDA interface rbuf used before took twice the CPU time (6 to 7.5% of
+//! ShadowPlay uses. The CUDA interface klipin used before took twice the CPU time (6 to 7.5% of
 //! one logical CPU against 2 to 3.5% for this one, measured with the same 60 Hz grab loop).
 //!
-//! NvFBC's own "wait for the next frame" grab spins a CPU core inside the driver. So rbuf paces
+//! NvFBC's own "wait for the next frame" grab spins a CPU core inside the driver. So klipin paces
 //! the grabs itself: it sleeps in `IDXGIOutput::WaitForVBlank`, a kernel wait, and then takes the
 //! frame the driver already has with a non-blocking grab, exactly once per output frame.
 //!
-//! `NvFBC64.dll` is loaded at run time, so rbuf still starts on machines without it and falls
+//! `NvFBC64.dll` is loaded at run time, so klipin still starts on machines without it and falls
 //! back to Windows Graphics Capture.
 
 use std::ffi::c_void;
@@ -63,7 +63,7 @@ const KEY: [u32; 4] = [0, 0, 0, 0];
 
 /// `NVFBC_TO_DX9_VID`: capture into the caller's Direct3D 9 surfaces.
 const INTERFACE_DX9: u32 = 0x2003;
-/// `NVFBC_TO_SYS`, only for `rbuf --nvfbc-status`.
+/// `NVFBC_TO_SYS`, only for `klipin --nvfbc-status`.
 const INTERFACE_SYS: u32 = 0x1204;
 /// `NVFBC_TODX9VID_ARGB`: 8-bit B, G, R, A, the layout of `DXGI_FORMAT_B8G8R8A8_UNORM`.
 const MODE_ARGB: u32 = 0;
@@ -298,7 +298,22 @@ pub struct NvfbcCapture {
 pub struct VBlank(pub IDXGIOutput);
 unsafe impl Send for VBlank {}
 
-/// rbuf's Direct3D 9 device on the same GPU as its Direct3D 11 device, and the query that tells
+/// Номер монитора в Windows числом, чтобы передавать его между потоками.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MonitorId(isize);
+
+/// Монитор, который нужно снимать, и его размер.
+fn display_of(vblank: &Option<VBlank>) -> (Option<MonitorId>, (u32, u32)) {
+    match vblank.as_ref().and_then(|v| unsafe { v.0.GetDesc() }.ok()) {
+        Some(d) => {
+            let r = d.DesktopCoordinates;
+            (Some(MonitorId(d.Monitor.0 as isize)), ((r.right - r.left) as u32, (r.bottom - r.top) as u32))
+        }
+        None => (None, (1920, 1080)),
+    }
+}
+
+/// klipin's Direct3D 9 device on the same GPU as its Direct3D 11 device, and the query that tells
 /// when a grab has finished on the GPU.
 struct Dx9 {
     device: IDirect3DDevice9Ex,
@@ -306,15 +321,22 @@ struct Dx9 {
 }
 
 impl Dx9 {
-    fn new(luid: LUID) -> Result<Dx9, String> {
+    /// Монитор выбирает именно это устройство: `adapter_idx` драйвер для Direct3D 9 не смотрит
+    /// и без привязки всегда отдаёт главный экран.
+    fn new(luid: LUID, monitor: Option<MonitorId>) -> Result<Dx9, String> {
         unsafe {
             let d3d = Direct3DCreate9Ex(D3D_SDK_VERSION).map_err(|e| hr(e, "Direct3D 9"))?;
-            let adapter = (0..d3d.GetAdapterCount())
-                .find(|&i| {
-                    let mut l = LUID::default();
-                    d3d.GetAdapterLUID(i, &mut l).is_ok() && l.LowPart == luid.LowPart && l.HighPart == luid.HighPart
-                })
-                .unwrap_or(0);
+            let on_gpu = |i: u32| {
+                let mut l = LUID::default();
+                d3d.GetAdapterLUID(i, &mut l).is_ok() && l.LowPart == luid.LowPart && l.HighPart == luid.HighPart
+            };
+            let mut adapters = 0..d3d.GetAdapterCount();
+            let adapter = match monitor {
+                Some(m) => adapters
+                    .find(|&i| on_gpu(i) && MonitorId(d3d.GetAdapterMonitor(i).0 as isize) == m)
+                    .ok_or("Direct3D 9: the monitor is not on this GPU")?,
+                None => adapters.find(|&i| on_gpu(i)).unwrap_or(0),
+            };
             let mut pp = D3DPRESENT_PARAMETERS {
                 BackBufferWidth: 1,
                 BackBufferHeight: 1,
@@ -333,7 +355,7 @@ impl Dx9 {
                 // DISABLE_PSGP_THREADING: no driver worker thread. NVIDIA's Direct3D 9 driver
                 // otherwise hands every call to a thread of its own that spins (a `pause` loop)
                 // after each one waiting for the next: measured with xperf, that thread was 3 to
-                // 6% of one logical CPU, most of rbuf's time; with the flag rbuf as a whole
+                // 6% of one logical CPU, most of klipin's time; with the flag klipin as a whole
                 // took 1.8%.
                 (D3DCREATE_HARDWARE_VERTEXPROCESSING
                     | D3DCREATE_FPU_PRESERVE
@@ -548,18 +570,11 @@ impl NvfbcCapture {
         let (g, s2) = (gpu.clone(), stop.clone());
         // The first buffer size: the display's. A process's frames may be another size; the
         // buffers are made again when a frame does not fit.
-        let first_size = vblank
-            .as_ref()
-            .and_then(|v| unsafe { v.0.GetDesc() }.ok())
-            .map(|d| {
-                let r = d.DesktopCoordinates;
-                ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
-            })
-            .unwrap_or((1920, 1080));
+        let (monitor, first_size) = display_of(&vblank);
         let thread = std::thread::spawn(move || {
             let load = || -> Result<(CreateEx, Dx9), String> {
                 let m = load_nvfbc()?;
-                Ok((unsafe { sym(m, s!("NvFBC_CreateEx"))? }, Dx9::new(g.luid)?))
+                Ok((unsafe { sym(m, s!("NvFBC_CreateEx"))? }, Dx9::new(g.luid, monitor)?))
             };
             let (create, dx9) = match load() {
                 Ok(v) => v,
@@ -659,7 +674,7 @@ fn run(
             match opened {
                 Ok(s) => {
                     if ready.is_none() {
-                        eprintln!("rbuf: NvFBC is capturing {} again", describe(source));
+                        eprintln!("klipin: NvFBC is capturing {} again", describe(source));
                     }
                     session = Some(s);
                     failures = 0;
@@ -699,12 +714,12 @@ fn run(
             if failures > 50 {
                 if matches!(source, Source::Process(_)) {
                     // The process stopped presenting (or exited): wait for it with a new session.
-                    eprintln!("rbuf: NvFBC lost {} ({})", describe(source), nvfbc_error(r));
+                    eprintln!("klipin: NvFBC lost {} ({})", describe(source), nvfbc_error(r));
                     session.take().unwrap().close();
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     continue;
                 }
-                eprintln!("rbuf: NvFBC capture stopped: {}", nvfbc_error(r));
+                eprintln!("klipin: NvFBC capture stopped: {}", nvfbc_error(r));
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -722,7 +737,7 @@ fn run(
             match make_buffers(gpu, dx9, size).and_then(|b| s.setup(&b, cursor).map(|_| b)) {
                 Ok(b) => buffers = b,
                 Err(e) => {
-                    eprintln!("rbuf: NvFBC: {e}");
+                    eprintln!("klipin: NvFBC: {e}");
                     session.take().unwrap().close();
                     buffers.clear();
                 }
@@ -739,11 +754,11 @@ fn run(
         }
         next = (next + 1) % buffers.len();
         if let Some(tx) = ready.take() {
-            eprintln!("rbuf: NvFBC is capturing {}", describe(source));
+            eprintln!("klipin: NvFBC is capturing {}", describe(source));
             let _ = tx.send(Ok((w, h)));
         }
     }
-    if std::env::var_os("RBUF_NVFBC_DEBUG").is_some() {
+    if std::env::var_os("KLIPIN_NVFBC_DEBUG").is_some() {
         let secs = (clock::now() - started) as f64 / 1e7;
         eprintln!("NvFBC: {grabs} grabs in {secs:.1} s ({:.1} per second)", grabs as f64 / secs);
     }
@@ -797,17 +812,10 @@ impl NvfbcEncoder {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<Result<(u32, u32), String>>();
         let (luid, s2) = (gpu.luid, stop.clone());
-        let display = vblank
-            .as_ref()
-            .and_then(|v| unsafe { v.0.GetDesc() }.ok())
-            .map(|d| {
-                let r = d.DesktopCoordinates;
-                ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
-            })
-            .unwrap_or((1920, 1080));
+        let (monitor, display) = display_of(&vblank);
         let thread = std::thread::spawn(move || {
             let pace = Pace::new(vblank, o.fps);
-            if let Err(e) = run_direct(luid, source, display, &pace, o, &s2, &tx) {
+            if let Err(e) = run_direct((luid, monitor), source, display, &pace, o, &s2, &tx) {
                 let _ = tx.send(Err(e));
             }
         });
@@ -834,7 +842,7 @@ impl Drop for NvfbcEncoder {
 /// The direct capture loop. Returns an error only before the first frame; later failures are
 /// reported and handled in place.
 fn run_direct(
-    luid: LUID,
+    (luid, monitor): (LUID, Option<MonitorId>),
     source: Source,
     display: (u32, u32),
     pace: &Pace,
@@ -844,7 +852,7 @@ fn run_direct(
 ) -> Result<(), String> {
     let m = load_nvfbc()?;
     let create: CreateEx = unsafe { sym(m, s!("NvFBC_CreateEx"))? };
-    let dx9 = Dx9::new(luid)?;
+    let dx9 = Dx9::new(luid, monitor)?;
 
     // The source size: the display's, or for a process the size of what it presents, read from
     // a first unscaled grab into surfaces of the display's size. (A scaled grab reports the
@@ -878,7 +886,7 @@ fn run_direct(
     let settings = (o.settings)(size);
     let mut enc = Nvenc::new(dx9.device.as_raw(), &raw(&surfaces), &settings, Matrix::Bt601, o.out)?;
     let _ = ready.send(Ok(size));
-    eprintln!("rbuf: NvFBC is capturing {} (NV12, straight into NVENC)", describe(source));
+    eprintln!("klipin: NvFBC is capturing {} (NV12, straight into NVENC)", describe(source));
 
     let frame = |i: i64| i * 10_000_000 / o.fps.max(1) as i64;
     let (mut due, mut failures, mut grabs) = (clock::now(), 0, 0u64);
@@ -907,7 +915,7 @@ fn run_direct(
             enc.release(slot);
             failures += 1;
             if failures > 50 {
-                eprintln!("rbuf: NvFBC lost {} ({}); trying again", describe(source), nvfbc_error(r));
+                eprintln!("klipin: NvFBC lost {} ({}); trying again", describe(source), nvfbc_error(r));
                 session.close();
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 match Session::open(create, &dx9, source)
@@ -916,10 +924,10 @@ fn run_direct(
                     Ok(s) => {
                         session = s;
                         failures = 0;
-                        eprintln!("rbuf: NvFBC is capturing {} again", describe(source));
+                        eprintln!("klipin: NvFBC is capturing {} again", describe(source));
                     }
                     Err(e) => {
-                        eprintln!("rbuf: NvFBC: {e}");
+                        eprintln!("klipin: NvFBC: {e}");
                         // Keep a session object to retry with: opening again is the retry.
                         session = loop {
                             if stop.load(Ordering::Relaxed) {
@@ -956,12 +964,12 @@ fn run_direct(
                 o.stats[0].fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {
-                eprintln!("rbuf: {e}");
+                eprintln!("klipin: {e}");
                 o.stats[2].fetch_add(1, Ordering::Relaxed);
             }
         }
     }
-    if std::env::var_os("RBUF_NVFBC_DEBUG").is_some() {
+    if std::env::var_os("KLIPIN_NVFBC_DEBUG").is_some() {
         let secs = (clock::now() - start) as f64 / 1e7;
         eprintln!("NvFBC: {grabs} grabs in {secs:.1} s ({:.1} per second)", grabs as f64 / secs);
     }
@@ -989,7 +997,7 @@ impl Drop for NvfbcCapture {
 }
 
 /// Tries to create a session of each interface type, with and without the key, and reports the
-/// driver's answers. For `rbuf --nvfbc-status`.
+/// driver's answers. For `klipin --nvfbc-status`.
 pub fn probe() -> Vec<String> {
     let mut out = Vec::new();
     match status() {
@@ -1007,7 +1015,7 @@ pub fn probe() -> Vec<String> {
     let Ok(create) = (unsafe { sym::<CreateEx>(m, s!("NvFBC_CreateEx")) }) else {
         return out;
     };
-    let dx9 = Dx9::new(LUID::default()).ok();
+    let dx9 = Dx9::new(LUID::default(), None).ok();
     for (name, kind) in [("to system memory", INTERFACE_SYS), ("to Direct3D 9", INTERFACE_DX9)] {
         for keyed in [false, true] {
             for adapter in 0..2u32 {

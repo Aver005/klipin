@@ -107,13 +107,13 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
     }
     unsafe {
         let inst = GetModuleHandleW(None).unwrap();
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: w!("rbuf-game"), ..Default::default() };
+        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: w!("klipin-game"), ..Default::default() };
         RegisterClassW(&wc);
         let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
-            w!("rbuf-game"),
-            w!("rbuf game"),
+            w!("klipin-game"),
+            w!("klipin game"),
             WS_POPUP | WS_VISIBLE,
             0,
             0,
