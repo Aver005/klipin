@@ -61,10 +61,6 @@ impl Marks {
         self.manual.iter().min().is_some_and(|first| now - first > rules.forget)
     }
 
-    pub fn has_manual(&self) -> bool {
-        !self.manual.is_empty()
-    }
-
     pub fn last_manual(&self) -> Option<i64> {
         self.manual.iter().max().copied()
     }
@@ -73,6 +69,27 @@ impl Marks {
     pub fn clear_until(&mut self, to: i64) {
         self.manual.retain(|&mark| mark > to);
         self.auto.retain(|&mark| mark > to);
+    }
+}
+
+/// Серия убийств за раунд. Не сохранил сам — уйдёт в черновики.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Streak {
+    pub from: i64,
+    pub last: i64,
+    pub kills: usize,
+}
+
+impl Streak {
+    /// Серия целиком попала в клип с такими краями.
+    pub fn is_inside(&self, from: i64, to: i64) -> bool {
+        self.from >= from && self.last <= to
+    }
+
+    /// Следующее убийство того же раунда продолжает серию, иначе это уже новая.
+    pub fn grow(current: Option<Streak>, at: i64, in_round: usize, rules: &Rules) -> Streak {
+        let from = current.filter(|s| in_round > s.kills).map_or(at - rules.lead, |s| s.from);
+        Streak { from, last: at, kills: in_round }
     }
 }
 
@@ -160,5 +177,23 @@ mod tests {
         marks.add_manual(0);
         assert!(!marks.is_forgotten(1799 * S, &rules()));
         assert!(marks.is_forgotten(1801 * S, &rules()));
+    }
+
+    #[test]
+    fn a_streak_grows_within_a_round_and_restarts_in_the_next() {
+        let mut streak = None;
+        for (at, in_round) in [(100, 1), (105, 2), (110, 3)] {
+            streak = Some(Streak::grow(streak, at * S, in_round, &rules()));
+        }
+        assert_eq!(streak, Some(Streak { from: 88 * S, last: 110 * S, kills: 3 }));
+        assert_eq!(Streak::grow(streak, 200 * S, 1, &rules()).from, 188 * S);
+    }
+
+    #[test]
+    fn a_kill_after_the_key_leaves_the_streak_unsaved() {
+        let streak = Streak { from: 88 * S, last: 110 * S, kills: 4 };
+        assert!(streak.is_inside(80 * S, 110 * S));
+        assert!(!streak.is_inside(80 * S, 109 * S));
+        assert!(!streak.is_inside(90 * S, 120 * S));
     }
 }

@@ -14,13 +14,17 @@ use crate::log;
 const FILE: &str = "gamestate_integration_klipin.cfg";
 /// Сообщения CS2 занимают пару килобайт, больше — не она.
 const MAX_BODY: usize = 256 * 1024;
-const PATIENCE: Duration = Duration::from_secs(2);
+const PATIENCE: Duration = Duration::from_millis(500);
 
 /// Кладёт файл в игру и слушает её. Игра прочитает файл при следующем запуске.
 pub fn listen(home: &Path, on_kill: impl Fn(Kill) + Send + 'static) -> io::Result<()> {
     let token = token(&home.join("cs2-token"))?;
     let config = cs2::config(&token);
-    for folder in config_folders() {
+    let folders = config_folders();
+    if folders.is_empty() {
+        log::write("CS2 не нашёл, меток по убийствам не будет");
+    }
+    for folder in folders {
         let path = folder.join(FILE);
         if fs::read_to_string(&path).is_ok_and(|now| now == config) {
             continue;

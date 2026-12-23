@@ -22,7 +22,7 @@ use crate::clip::{self, AudioFormat};
 use crate::cs2::Kill;
 use crate::history::{Clip, History, Limits, VideoFormat, VideoPacket, SECOND};
 use crate::log;
-use crate::marks::{self, Marks};
+use crate::marks::{self, Marks, Streak};
 use crate::nal;
 use crate::settings::Settings;
 
@@ -60,14 +60,6 @@ struct Job {
     draft: bool,
 }
 
-/// Серия убийств за раунд. Не сохранил сам — уйдёт в черновики.
-struct Streak {
-    from: i64,
-    to: i64,
-    kills: usize,
-    due: Option<Instant>,
-}
-
 pub fn run(settings: Settings, home: &Path) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     let commands = tx.clone();
@@ -82,8 +74,10 @@ pub fn run(settings: Settings, home: &Path) -> Result<(), String> {
         if let Err(e) = gsi::listen(home, move |kill| drop(kills.send(Message::Kill(clock::now(), kill)))) {
             log::write(&format!("убийства из CS2 не слышу: {e}"));
         }
+    } else if let Err(why) = gsi::remove_config() {
+        log::write(&format!("файл в CS2 не убрался: {why}"));
     }
-    drafts::keep_tidy(&settings.folder, settings.draft_days);
+    drafts::keep_tidy(clip_folders(&settings).map(|f| drafts::folder(&f)), settings.draft_days);
     let mut engine = Engine::new(settings, tx);
     if let Err(why) = engine.run(&rx) {
         // Выходим сразу: поток, зависший в драйвере, не дождался бы никто, даже сторож.
@@ -96,6 +90,11 @@ pub fn run(settings: Settings, home: &Path) -> Result<(), String> {
     });
     engine.finish_writing(&rx);
     Ok(())
+}
+
+/// Нет диска или места в основной папке — кладём в обычные «Видео», но не теряем.
+fn clip_folders(settings: &Settings) -> [PathBuf; 2] {
+    [settings.folder.clone(), Settings::default().folder]
 }
 
 /// Опечатка в клавише не повод остаться без записи.
@@ -132,6 +131,8 @@ struct Engine {
     marks: Marks,
     rules: marks::Rules,
     streak: Option<Streak>,
+    /// Когда серия уйдёт в черновики, если она того стоит.
+    streak_due: Option<Instant>,
     writer: Sender<Job>,
     /// Клипы, которые ещё пишутся на диск.
     writing: usize,
@@ -181,6 +182,7 @@ impl Engine {
                 settings.forget_minutes,
             ),
             streak: None,
+            streak_due: None,
             writing: 0,
             settings,
         }
@@ -240,31 +242,30 @@ impl Engine {
 
     fn on_kill(&mut self, at: i64, kill: Kill) {
         self.marks.add_auto(at, &self.rules);
-        let from = match &self.streak {
-            Some(streak) if kill.in_round > streak.kills => streak.from,
-            // Начался новый раунд, а прошлая серия ещё ждёт своего часа.
-            Some(_) => {
-                self.draft_streak();
-                at - self.rules.lead
-            }
-            None => at - self.rules.lead,
-        };
-        let strong = kill.counts && kill.in_round >= self.settings.draft_kills;
-        let due = strong.then(|| Instant::now() + DRAFT_WAIT);
-        self.streak = Some(Streak { from, to: at + AFTERMATH, kills: kill.in_round, due });
+        // Ноль за раунд: граната добила кого-то уже после смерти, момент прошёл.
+        if kill.in_round == 0 {
+            return;
+        }
+        if self.streak.is_some_and(|s| kill.in_round <= s.kills) {
+            self.draft_streak();
+        }
+        self.streak = Some(Streak::grow(self.streak, at, kill.in_round, &self.rules));
+        if kill.counts && kill.in_round >= self.settings.draft_kills {
+            self.streak_due = Some(Instant::now() + DRAFT_WAIT);
+        }
     }
 
     /// Забытое не пропадает: через время уходит в черновики само.
     fn keep_forgotten(&mut self) {
         if let Some(e) = self.history.take_trouble() {
             log::write(&format!("беда. метку не удержать, диск не принимает: {e}"));
-            self.marks.clear_until(clock::now());
             sounds::play(Sound::Alarm);
+            self.draft_marked("спасаю то, что держала метка");
         }
         if self.marks.is_forgotten(clock::now(), &self.rules) {
             self.draft_marked("метка забыта");
         }
-        if self.streak.as_ref().and_then(|s| s.due).is_some_and(|due| Instant::now() >= due) {
+        if self.streak_due.is_some_and(|due| Instant::now() >= due) {
             self.draft_streak();
         }
     }
@@ -279,12 +280,14 @@ impl Engine {
     }
 
     fn draft_streak(&mut self) {
-        // Метка держит то же самое, серия попадёт в её клип.
-        let ready = self.streak.take().filter(|s| s.due.is_some() && !self.marks.has_manual());
-        if let Some(streak) = ready {
-            log::write(&format!("{} убийства за раунд, кладу в черновики", streak.kills));
-            self.write(streak.from, streak.to, true);
+        let due = self.streak_due.take();
+        let Some(streak) = self.streak.take().filter(|_| due.is_some()) else { return };
+        // Метка раньше серии держит и её: серия попадёт в тот же клип.
+        if self.marks.pin(&self.rules).is_some_and(|pin| pin <= streak.from) {
+            return;
         }
+        log::write(&format!("убийств за раунд: {}, кладу в черновики", streak.kills));
+        self.write(streak.from, streak.last + AFTERMATH, true);
     }
 
     fn on_written(&mut self, result: Result<PathBuf, String>, draft: bool) {
@@ -389,8 +392,9 @@ impl Engine {
             return;
         }
         // Серия уже в клипе, второй раз в черновики не нужна.
-        if self.streak.as_ref().is_some_and(|s| s.from >= from) {
+        if self.streak.is_some_and(|s| s.is_inside(from, to)) {
             self.streak = None;
+            self.streak_due = None;
         }
         self.marks.clear_until(to);
         self.history.pin(self.marks.pin(&self.rules));
@@ -412,8 +416,7 @@ impl Engine {
 
 /// Пишет клипы в стороне, чтобы медленный диск не задержал запись.
 fn start_writer(settings: &Settings, tracks: &[Track], done: Sender<Message>) -> Sender<Job> {
-    // Нет диска или места в основной папке — кладём в обычные «Видео», но не теряем.
-    let usual = [settings.folder.clone(), Settings::default().folder];
+    let usual = clip_folders(settings);
     let spare = usual.clone().map(|folder| drafts::folder(&folder));
     let formats: Vec<_> = tracks
         .iter()

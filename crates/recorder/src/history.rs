@@ -163,7 +163,7 @@ impl History {
 
     /// Удержанное меткой и старое переносит на диск, чтобы не занять память игры.
     fn unload(&mut self, newest: i64) {
-        while self.pin.is_some() {
+        while self.pin.is_some() && self.trouble.is_none() {
             let Some((epoch, end)) = self.first_group_in_memory() else { return };
             let group_end = self.epochs[epoch].packets.get(end).or_else(|| self.epochs.get(epoch + 1)?.packets.front());
             let Some(group_end) = group_end.map(|p| p.pts) else { return };
@@ -171,10 +171,8 @@ impl History {
                 return;
             }
             if let Err(e) = self.unload_group(epoch, end) {
-                // Диск не принял: дальше живём обычной памятью, метку не удержать.
+                // Метку не снимаем: хозяин памяти сперва спасёт то, что она держит.
                 self.trouble = Some(e);
-                self.pin(None);
-                self.forget(newest);
                 return;
             }
         }
@@ -415,7 +413,28 @@ mod tests {
         fill_numbered(&mut h, 0..900);
         assert!(h.take_trouble().is_some());
         assert!(h.take_trouble().is_none());
+        // До снятия метки ничего не потеряно.
+        assert_eq!(h.cut(0, i64::MAX)[0].video.len(), 900);
+        h.pin(None);
+        fill_numbered(&mut h, 900..930);
         assert!(h.held() < 7 * SECOND);
         assert!(!h.cut(26 * SECOND, i64::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_new_mark_does_not_spoil_a_clip_still_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = History::new(1, Limits { keep: 5 * SECOND, max_bytes: usize::MAX, spool: dir.path().into() });
+        h.begin(format(1920));
+        h.pin(Some(0));
+        fill_numbered(&mut h, 0..600);
+        let clip = h.cut(0, i64::MAX).remove(0);
+        h.pin(None);
+        h.pin(Some(18 * SECOND));
+        fill_numbered(&mut h, 600..1200);
+        assert!(h.take_trouble().is_none());
+        for (i, packet) in clip.video.iter().enumerate() {
+            assert_eq!(packet.data.load().unwrap()[..8], (i as i64).to_le_bytes());
+        }
     }
 }

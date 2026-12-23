@@ -8,18 +8,19 @@ use super::system;
 use crate::log;
 
 const FOLDER: &str = "Черновики";
+/// Дата и время в имени клипа, цифры заменены нулями.
+const TIME_SHAPE: &str = " 0000.00.00 - 00.00.00";
 const LOOK: Duration = Duration::from_secs(3600);
 
 pub fn folder(clips: &Path) -> PathBuf {
     clips.join(FOLDER)
 }
 
-/// Раз в час убирает черновики старше `days` дней.
-pub fn keep_tidy(clips: &Path, days: u32) {
-    let folder = folder(clips);
+/// Раз в час убирает из этих папок черновики старше `days` дней.
+pub fn keep_tidy(folders: [PathBuf; 2], days: u32) {
     let age = Duration::from_secs(days as u64 * 24 * 3600);
     std::thread::spawn(move || loop {
-        for path in expired(&folder, SystemTime::now(), age) {
+        for path in folders.iter().flat_map(|folder| expired(folder, SystemTime::now(), age)) {
             match system::recycle(&path) {
                 Ok(()) => log::write(&format!("старый черновик ушёл в корзину: {}", path.display())),
                 Err(e) => log::write(&format!("черновик не убрался: {}: {e}", path.display())),
@@ -46,11 +47,13 @@ fn expired(folder: &Path, now: SystemTime, age: Duration) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Имя начинается с названия папки, как называет сам Клипин. Переименовал — значит, дорожишь.
+/// Имя ровно такое, как даёт сам Клипин. Дописал хоть слово — значит, дорожишь.
 fn is_ours(path: &Path, game: &str) -> bool {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    let rest = name.strip_prefix(game).unwrap_or_default();
-    path.extension().is_some_and(|e| e == "mp4") && rest.starts_with(" 20") && rest.contains(" - ")
+    let time = name.strip_prefix(game).unwrap_or_default();
+    let shape: String = time.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+    let (stamp, number) = shape.split_at_checked(TIME_SHAPE.len()).unwrap_or_default();
+    path.extension().is_some_and(|e| e == "mp4") && stamp == TIME_SHAPE && ["", " (0)", " (00)"].contains(&number)
 }
 
 #[cfg(test)]
@@ -63,7 +66,9 @@ mod tests {
         let game = dir.path().join("Counter-Strike 2");
         fs::create_dir_all(&game).unwrap();
         let ours = game.join("Counter-Strike 2 2026.12.24 - 01.22.33.mp4");
-        for name in [ours.as_path(), &game.join("мой эйс.mp4"), &game.join("notes.txt"), &dir.path().join("x.mp4")] {
+        let named = game.join("Counter-Strike 2 2026.12.24 - 01.22.33 эйс.mp4");
+        for name in [ours.as_path(), &named, &game.join("мой эйс.mp4"), &game.join("notes.txt"), &dir.path().join("x.mp4")]
+        {
             fs::write(name, "").unwrap();
         }
         let week = Duration::from_secs(7 * 24 * 3600);

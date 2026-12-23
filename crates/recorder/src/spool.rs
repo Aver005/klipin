@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
@@ -19,7 +20,10 @@ pub struct Spool {
 impl Spool {
     pub fn create(folder: &Path) -> io::Result<Self> {
         fs::create_dir_all(folder)?;
-        let path = folder.join(format!(".klipin-{}.tmp", std::process::id()));
+        // Прошлый файл может ещё читать недописанный клип, поэтому имя каждый раз новое.
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = folder.join(format!(".klipin-{}-{number}.tmp", std::process::id()));
         let file = OpenOptions::new()
             .read(true)
             .write(true)
