@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
-mod folder_dialog;
+mod dialogs;
 
 use tauri::Manager;
 
@@ -14,12 +14,26 @@ fn main() {
                 let _ = window.set_focus();
             }
         }))
+        .manage(commands::Foreign::default())
+        .setup(|_| {
+            if let Err(why) = commands::ensure_running() {
+                eprintln!("{why}");
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::view,
             commands::save,
             commands::status,
             commands::example,
+            commands::autostart,
             commands::choose_folder,
+            commands::add_sound,
+            commands::foreign_sound,
+            commands::store_sound,
+            commands::remove_sound,
+            commands::play_sound,
+            commands::show_notice,
             commands::open_place,
             commands::set_autostart,
             commands::turn_on,

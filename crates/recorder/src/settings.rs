@@ -28,6 +28,15 @@ pub struct Settings {
     pub max_memory_mb: u32,
     /// Громкость сигналов, 0–100. Сигнал о поломке слышен всегда.
     pub sound_volume: u8,
+    /// Готовый звук или свой: `file:имя`.
+    pub saved_sound: String,
+    pub marked_sound: String,
+    pub failed_sound: String,
+    /// Плашка поверх игры.
+    pub notices: bool,
+    pub notices_right: bool,
+    /// Новый клип не повторяет прошлый: начинается не раньше его конца.
+    pub continue_last: bool,
     pub save_key: String,
     pub mark_key: String,
     /// Через столько минут метка без сохранения уходит в черновики.
@@ -82,6 +91,12 @@ impl Default for Settings {
             memory_seconds: 300,
             max_memory_mb: 3000,
             sound_volume: 50,
+            saved_sound: "ding".into(),
+            marked_sound: "tick".into(),
+            failed_sound: "low".into(),
+            notices: true,
+            notices_right: false,
+            continue_last: true,
             save_key: "Numpad5".into(),
             mark_key: "Numpad4".into(),
             forget_minutes: 30,

@@ -3,12 +3,9 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
-use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY,
-    RRF_RT_REG_SZ,
-};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::WIN32_ERROR;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, RRF_RT_REG_BINARY, RRF_RT_REG_SZ};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, TerminateProcess, ABOVE_NORMAL_PRIORITY_CLASS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -16,27 +13,10 @@ use windows::Win32::UI::Shell::{
     SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
 };
 
-const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const NAME: PCWSTR = w!("Klipin");
 const SHADOWPLAY: PCWSTR = w!(r"Software\NVIDIA Corporation\Global\ShadowPlay\NVSPCAPS");
 
 fn check(status: WIN32_ERROR) -> Result<(), String> {
     status.ok().map_err(|e| e.message())
-}
-
-/// Запускать `exe` вместе с Windows. `None` — больше не запускать.
-pub fn set_autostart(exe: Option<&Path>) -> Result<(), String> {
-    let Some(exe) = exe else {
-        let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) };
-        return if status == ERROR_FILE_NOT_FOUND { Ok(()) } else { check(status) };
-    };
-    let line = HSTRING::from(format!("\"{}\"", exe.display()));
-    let bytes = (line.len() as u32 + 1) * 2;
-    check(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(line.as_ptr().cast()), bytes) })
-}
-
-pub fn has_autostart() -> bool {
-    read_text(RUN, NAME, RRF_RT_REG_SZ).is_some()
 }
 
 /// Куда складывал клипы ShadowPlay: при первом запуске продолжаем там же.
@@ -70,7 +50,7 @@ pub fn recycle(path: &Path) -> Result<(), String> {
     }
 }
 
-fn read_text(key: PCWSTR, name: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<String> {
+pub fn read_text(key: PCWSTR, name: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<String> {
     let mut buffer = [0u16; 520];
     let mut bytes = std::mem::size_of_val(&buffer) as u32;
     let out = Some(buffer.as_mut_ptr().cast());

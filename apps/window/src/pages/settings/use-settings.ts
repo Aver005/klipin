@@ -27,6 +27,13 @@ export function useSettings() {
 
   useEffect(() => {
     void commands.view().then(show, (reason) => setFault(String(reason)));
+    // Автозапуск могли выключить в Диспетчере задач, пока окно было позади.
+    const recheck = () =>
+      void commands.autostart().then((autostart) => {
+        if (latest.current) show({ ...latest.current, autostart });
+      });
+    addEventListener("focus", recheck);
+    return () => removeEventListener("focus", recheck);
   }, []);
 
   const change = (patch: Partial<Settings>) => {
@@ -42,10 +49,13 @@ export function useSettings() {
     );
   };
 
-  const setAutostart = (autostart: boolean) => {
-    if (latest.current) show({ ...latest.current, autostart });
-    void attempt(() => commands.setAutostart(autostart));
-  };
+  /** Действие, после которого меняется не только файл настроек. */
+  const act = (action: () => Promise<unknown>) =>
+    attempt(async () => {
+      await action();
+      const fresh = await commands.view();
+      show({ ...fresh, settings: latest.current?.settings ?? fresh.settings });
+    });
 
-  return { view, fault, change, attempt, setAutostart };
+  return { view, fault, change, attempt, act };
 }

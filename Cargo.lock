@@ -1693,18 +1693,19 @@ dependencies = [
 
 [[package]]
 name = "klipin-recorder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
  "tempfile",
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
 name = "klipin-window"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "klipin-recorder",
  "serde",

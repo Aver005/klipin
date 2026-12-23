@@ -1,6 +1,6 @@
 [package]
 name = "klipin-window"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Окно настроек Клипина. Запускается по просьбе и не живёт в памяти во время игры."
 

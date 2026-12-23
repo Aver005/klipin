@@ -1,11 +1,8 @@
-import type { Place, Screen, Settings } from "@/shared/api";
+import type { Settings, View } from "@/shared/api";
 
-export interface SectionProps {
-  settings: Settings;
-  screens: Screen[];
-  autostart: boolean;
+export interface SectionProps extends View {
   onChange: (patch: Partial<Settings>) => void;
-  onAutostart: (on: boolean) => void;
-  onOpen: (place: Place) => void;
+  /** Делает дело, перечитывает состояние и показывает ошибку, если не вышло. */
+  onAct: (action: () => Promise<unknown>) => void;
   onChooseFolder: () => void;
 }

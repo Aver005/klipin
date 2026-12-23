@@ -1,57 +1,119 @@
 //! Звуковые знаки: окна нет, а знать, что клип сохранён или запись сломалась, нужно сразу.
+//! Владелец выбирает готовый звук или приносит свой файл, он хранится уже расшифрованным.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use windows::core::PCWSTR;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
 
-const RATE: u32 = 48_000;
+use super::decode;
+use crate::settings::Settings;
+use crate::tones::{self, RATE};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Так в настройках помечен свой файл: `file:имя`.
+const OWN: &str = "file:";
+/// Пик звука при полной громкости: громче перекрикивало бы игру.
+const FULL: f32 = 0.5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sound {
-    /// Нажатие принято, клип пишется.
+    /// Клип уже на диске.
     Saved,
-    /// Метка поставлена. Короткий и тихий, чтобы не мешал в бою.
+    /// Метка поставлена.
     Marked,
-    Alarm,
+    /// Клип не сохранился или запись сломалась.
+    Failed,
 }
 
-/// Высота в герцах (0 — пауза) и длина в миллисекундах.
-fn notes(sound: Sound) -> &'static [(f32, u32)] {
-    match sound {
-        Sound::Saved => &[(880.0, 70), (1318.5, 130)],
-        Sound::Marked => &[(1046.5, 60)],
-        Sound::Alarm => &[(330.0, 180), (0.0, 80), (330.0, 180), (0.0, 80), (247.0, 350)],
-    }
-}
-
-/// Общая громкость знаков, 0–100.
-static VOLUME: AtomicU8 = AtomicU8::new(50);
-
-pub fn set_volume(volume: u8) {
-    VOLUME.store(volume, Ordering::Relaxed);
-}
-
-fn loudness(sound: Sound) -> f32 {
-    let volume = VOLUME.load(Ordering::Relaxed);
-    // О поломке надо знать, даже если остальные знаки выключены.
-    let volume = if sound == Sound::Alarm { volume.max(50) } else { volume };
-    volume as f32 / 100.0 * 0.44
-}
-
-fn wave(sound: Sound) -> Vec<u8> {
-    let loudness = loudness(sound);
-    let mut pcm: Vec<u8> = Vec::new();
-    for &(pitch, ms) in notes(sound) {
-        let count = RATE * ms / 1000;
-        for i in 0..count {
-            let t = i as f32 / RATE as f32;
-            // Мягкие края ноты, иначе щёлкает.
-            let edge = (i.min(count - i) as f32 / (RATE as f32 * 0.008)).min(1.0);
-            let value = (t * pitch * std::f32::consts::TAU).sin() * edge * loudness;
-            pcm.extend_from_slice(&((value * i16::MAX as f32) as i16).to_le_bytes());
+impl Sound {
+    fn usual(self) -> &'static str {
+        match self {
+            Sound::Saved => "ding",
+            Sound::Marked => "tick",
+            Sound::Failed => "low",
         }
     }
+}
+
+#[derive(Clone)]
+struct Config {
+    volume: u8,
+    saved: String,
+    marked: String,
+    failed: String,
+    folder: PathBuf,
+}
+
+static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
+
+pub fn folder(home: &Path) -> PathBuf {
+    home.join("sounds")
+}
+
+pub fn configure(settings: &Settings, home: &Path) {
+    let config = Config {
+        volume: settings.sound_volume,
+        saved: settings.saved_sound.clone(),
+        marked: settings.marked_sound.clone(),
+        failed: settings.failed_sound.clone(),
+        folder: folder(home),
+    };
+    *CONFIG.lock().unwrap_or_else(PoisonError::into_inner) = Some(config);
+}
+
+/// Играет в стороне, запись не ждёт.
+pub fn play(sound: Sound) {
+    std::thread::spawn(move || play_now(sound));
+}
+
+/// Играет и ждёт конца.
+pub fn play_now(sound: Sound) {
+    let Some(config) = CONFIG.lock().unwrap_or_else(PoisonError::into_inner).clone() else { return };
+    // О поломке надо знать, даже если остальные знаки выключены.
+    let volume = if sound == Sound::Failed { config.volume.max(50) } else { config.volume };
+    let choice = match sound {
+        Sound::Saved => &config.saved,
+        Sound::Marked => &config.marked,
+        Sound::Failed => &config.failed,
+    };
+    let samples = load(choice, &config.folder).or_else(|| load(sound.usual(), &config.folder));
+    if let Some(samples) = samples.filter(|_| volume > 0) {
+        emit(&samples, volume);
+    }
+}
+
+/// Проигрывает звук для примера, пока владелец выбирает.
+pub fn preview(choice: &str, volume: u8, home: &Path) {
+    let (choice, folder) = (choice.to_string(), folder(home));
+    std::thread::spawn(move || {
+        if let Some(samples) = load(&choice, &folder) {
+            emit(&samples, volume.max(25));
+        }
+    });
+}
+
+/// Стерео от -1 до 1.
+fn load(choice: &str, folder: &Path) -> Option<Vec<f32>> {
+    match choice.strip_prefix(OWN) {
+        Some(name) => {
+            let bytes = fs::read(folder.join(file_name(name))).ok()?;
+            Some(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect())
+        }
+        None => Some(tones::find(choice)?.samples().into_iter().flat_map(|s| [s, s]).collect()),
+    }
+}
+
+fn emit(samples: &[f32], volume: u8) {
+    let gain = volume as f32 / 100.0 * FULL * i16::MAX as f32;
+    let pcm: Vec<u8> = samples.iter().flat_map(|s| ((s * gain) as i16).to_le_bytes()).collect();
+    let wav = wave(&pcm);
+    let _ = unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_SYNC | SND_NODEFAULT) };
+}
+
+fn wave(pcm: &[u8]) -> Vec<u8> {
+    const CHANNELS: u16 = 2;
     let size = pcm.len() as u32;
     let mut wav = Vec::with_capacity(44 + pcm.len());
     wav.extend_from_slice(b"RIFF");
@@ -59,27 +121,93 @@ fn wave(sound: Sound) -> Vec<u8> {
     wav.extend_from_slice(b"WAVEfmt ");
     wav.extend_from_slice(&16u32.to_le_bytes());
     wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&CHANNELS.to_le_bytes());
     wav.extend_from_slice(&RATE.to_le_bytes());
-    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&(RATE * CHANNELS as u32 * 2).to_le_bytes());
+    wav.extend_from_slice(&(CHANNELS * 2).to_le_bytes());
     wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&size.to_le_bytes());
-    wav.extend(pcm);
+    wav.extend_from_slice(pcm);
     wav
 }
 
-/// Играет и ждёт конца.
-pub fn play_now(sound: Sound) {
-    if loudness(sound) == 0.0 {
-        return;
-    }
-    let wav = wave(sound);
-    let _ = unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, SND_MEMORY | SND_SYNC | SND_NODEFAULT) };
+/// Свой звук в хранилище: просто отсчёты, без заголовка.
+fn file_name(name: &str) -> String {
+    let safe: String = name.chars().filter(|c| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c)).take(60).collect();
+    format!("{}.pcm", safe.trim())
 }
 
-/// Играет в стороне, запись не ждёт.
-pub fn play(sound: Sound) {
-    std::thread::spawn(move || play_now(sound));
+/// Принимает файл владельца и возвращает его имя для настроек.
+pub fn import(file: &Path, home: &Path) -> Result<String, String> {
+    store(&name_of(file), &decode::read(file)?, home)
+}
+
+/// Имя файла без папки и расширения.
+pub fn name_of(file: &Path) -> String {
+    file.file_stem().unwrap_or_default().to_string_lossy().trim().to_string()
+}
+
+/// Кладёт готовые отсчёты: стерео, 48 кГц, 16 бит.
+pub fn store(name: &str, samples: &[i16], home: &Path) -> Result<String, String> {
+    if samples.iter().all(|&s| s == 0) {
+        return Err("в файле нет звука".into());
+    }
+    // Тихий файл поднимаем, громкий опускаем: громкость у всех звуков одна.
+    let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(1).max(1) as f32;
+    let gain = i16::MAX as f32 / peak;
+    let bytes: Vec<u8> = samples.iter().flat_map(|&s| ((s as f32 * gain) as i16).to_le_bytes()).collect();
+    let folder = folder(home);
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    fs::write(folder.join(file_name(name)), bytes).map_err(|e| e.to_string())?;
+    let stored = file_name(name);
+    Ok(format!("{OWN}{}", stored.trim_end_matches(".pcm")))
+}
+
+/// Свои звуки в том виде, как они записаны в настройках.
+pub fn own(home: &Path) -> Vec<String> {
+    let files = fs::read_dir(folder(home)).into_iter().flatten().flatten();
+    let mut names: Vec<String> =
+        files.filter_map(|f| Some(format!("{OWN}{}", f.file_name().to_string_lossy().strip_suffix(".pcm")?))).collect();
+    names.sort();
+    names
+}
+
+pub fn forget(choice: &str, home: &Path) -> Result<(), String> {
+    let name = choice.strip_prefix(OWN).ok_or("готовый звук убрать нельзя")?;
+    fs::remove_file(folder(home).join(file_name(name))).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_own_sound_is_kept_evened_out_and_can_be_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let quiet: Vec<u8> = (0..9600i32).flat_map(|i| (((i % 100) * 20) as i16).to_le_bytes()).collect();
+        let file = dir.path().join("мой: звук.wav".replace(':', ""));
+        fs::write(&file, wave(&quiet)).unwrap();
+        let choice = import(&file, dir.path()).unwrap();
+        assert_eq!(choice, "file:мой звук");
+        assert_eq!(own(dir.path()), std::slice::from_ref(&choice));
+        let peak = load(&choice, &folder(dir.path())).unwrap().into_iter().fold(0.0f32, f32::max);
+        assert!(peak > 0.99, "{peak}");
+        forget(&choice, dir.path()).unwrap();
+        assert!(own(dir.path()).is_empty());
+        assert!(load(&choice, &folder(dir.path())).is_none());
+    }
+
+    #[test]
+    fn rubbish_is_refused_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x.mp3");
+        fs::write(&file, "не звук").unwrap();
+        assert!(import(&file, dir.path()).unwrap_err().contains("не понимаю"));
+    }
+
+    #[test]
+    fn a_name_cannot_lead_out_of_the_folder() {
+        assert_eq!(file_name(r"..\..\settings"), "....settings.pcm");
+    }
 }

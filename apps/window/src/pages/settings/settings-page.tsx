@@ -9,8 +9,8 @@ import { useSettings } from "./use-settings";
 import { useStatus } from "./use-status";
 
 export function SettingsPage() {
-  const [tab, setTab] = useState<TabName>("clips");
-  const { view, fault, change, attempt, setAutostart } = useSettings();
+  const [tab, setTab] = useState<TabName>("main");
+  const { view, fault, change, attempt, act } = useSettings();
   const status = useStatus();
   const { title, body: Body } = TABS[tab];
 
@@ -37,8 +37,7 @@ export function SettingsPage() {
             <Body
               {...view}
               onChange={change}
-              onAutostart={setAutostart}
-              onOpen={(place) => void attempt(() => commands.openPlace(place))}
+              onAct={(action) => void act(action)}
               onChooseFolder={() => void chooseFolder()}
             />
           )}

@@ -43,6 +43,14 @@ pub fn send(command: &str) -> bool {
     }
 }
 
+/// Слушает ли кто-нибудь такую команду.
+pub fn is_heard(command: &str) -> bool {
+    match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &event_name(command)) } {
+        Ok(event) => unsafe { CloseHandle(event) }.is_ok(),
+        Err(_) => false,
+    }
+}
+
 struct Events(Vec<HANDLE>);
 // Номера событий можно ждать из любого потока.
 unsafe impl Send for Events {}

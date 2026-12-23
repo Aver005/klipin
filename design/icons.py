@@ -3,7 +3,7 @@
 from math import asin, cos, degrees, sin, pi
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 TRAY = ROOT / "crates/recorder/icons"
@@ -57,3 +57,33 @@ APP.mkdir(parents=True, exist_ok=True)
 for name, size in [("32x32", 32), ("128x128", 128), ("128x128@2x", 256)]:
     app(size).save(APP / f"{name}.png")
 app(256).save(APP / "icon.ico", sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)])
+
+
+def banner(width: int, height: int, ground: str, draw_on) -> Image.Image:
+    """Картинка установщика: NSIS понимает только BMP без прозрачности."""
+    image = Image.new("RGBA", (width, height), ground)
+    draw_on(image, ImageDraw.Draw(image))
+    return image.convert("RGB")
+
+
+def side(image: Image.Image, draw: ImageDraw.ImageDraw) -> None:
+    w, h = image.size
+    big = pin(int(w * 0.62), AMBER, "play", 0.02, INK)
+    image.alpha_composite(big, ((w - big.width) // 2, int(h * 0.24)))
+    title = ImageFont.truetype("seguisb.ttf", int(w * 0.13))
+    draw.text((w / 2, h * 0.63), "Клипин", font=title, fill="#f1eef6", anchor="mm")
+    small = ImageFont.truetype("segoeui.ttf", int(w * 0.058))
+    draw.multiline_text((w / 2, h * 0.715), "Помнит последние минуты.\nКнопка делает из них клип.", font=small, fill="#aca6b8", anchor="mm", align="center", spacing=int(w * 0.02))
+
+
+def head(image: Image.Image, draw: ImageDraw.ImageDraw) -> None:
+    w, h = image.size
+    small = pin(int(h * 0.74), AMBER, "play", 0.02, INK)
+    image.alpha_composite(small, (int(h * 0.12), (h - small.height) // 2))
+
+
+INSTALLER = ROOT / "apps/window/src-tauri/installer"
+INSTALLER.mkdir(parents=True, exist_ok=True)
+# Вдвое больше нужного: на экранах с масштабом картинка останется чёткой.
+banner(328, 628, INK, side).save(INSTALLER / "side.bmp")
+banner(300, 114, "#ffffff", head).save(INSTALLER / "head.bmp")

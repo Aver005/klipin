@@ -2,7 +2,7 @@
 //! уронить программу без единого слова, а запись должна жить. Он же показывает значок.
 
 use std::os::windows::io::AsRawHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -18,10 +18,12 @@ use windows::Win32::System::JobObjects::{
 use super::control::{self, Watch};
 use super::engine::RESTART_CODE;
 use super::sounds::{self, Sound};
+use super::toast::{self, Notice, Tone};
 use super::tray::{self, Choice, Closer, Face, Mood};
 use super::{status, system};
 use crate::log;
 use crate::settings::Settings;
+use crate::{first_settings, settings_path};
 
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(60);
@@ -64,7 +66,7 @@ impl Will {
     }
 }
 
-pub fn run(settings_path: PathBuf) -> Result<(), String> {
+pub fn run(home: PathBuf) -> Result<(), String> {
     let will = Will::new();
     let commands = will.clone();
     let listened = control::listen(&control::GUARD, move |watch| {
@@ -79,9 +81,9 @@ pub fn run(settings_path: PathBuf) -> Result<(), String> {
     let fallen = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Closer>();
     let keeper = {
-        let (will, fallen) = (will.clone(), fallen.clone());
+        let (will, fallen, home) = (will.clone(), fallen.clone(), home.clone());
         std::thread::spawn(move || {
-            if let Err(why) = keep(&will, &fallen) {
+            if let Err(why) = keep(&will, &fallen, &home) {
                 log::write(&why);
             }
             if let Ok(closer) = rx.recv() {
@@ -89,7 +91,7 @@ pub fn run(settings_path: PathBuf) -> Result<(), String> {
             }
         })
     };
-    let shown = tray::run(Box::new(Desk { will, fallen, settings_path }), |closer| {
+    let shown = tray::run(Box::new(Desk { will, fallen, home }), |closer| {
         let _ = tx.send(closer);
     });
     if let Err(e) = shown {
@@ -102,7 +104,7 @@ pub fn run(settings_path: PathBuf) -> Result<(), String> {
 }
 
 /// Держит запись живой, пока владелец не захочет выйти.
-fn keep(will: &Will, fallen: &AtomicBool) -> Result<(), String> {
+fn keep(will: &Will, fallen: &AtomicBool, home: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let job = Job::new()?;
     let mut pause = FIRST_PAUSE;
@@ -131,11 +133,22 @@ fn keep(will: &Will, fallen: &AtomicBool) -> Result<(), String> {
         }
         log::write(&format!("запись упала ({status}), поднимаю через {} с", pause.as_secs()));
         if system::somebody_here() {
-            sounds::play_now(Sound::Alarm);
+            cry_out(home);
         }
         will.wait(pause, Wish::Record);
         pause = (pause * 2).min(LONGEST_PAUSE);
     }
+}
+
+/// Настройки читаем заново: сторож живёт долго, а владелец мог их сменить.
+fn cry_out(home: &Path) {
+    let settings = Settings::load(&settings_path(home), first_settings);
+    sounds::configure(&settings, home);
+    if settings.notices {
+        let (title, detail) = ("Запись прервалась".into(), "Уже поднимаю, последние минуты пропали".into());
+        toast::show(Notice { tone: Tone::Failed, title, detail, right: settings.notices_right });
+    }
+    sounds::play_now(Sound::Failed);
 }
 
 /// Ждёт конца записи. Просьбу остановиться повторяет: только что запущенная запись
@@ -188,7 +201,7 @@ struct Desk {
     will: Will,
     /// Запись хоть раз падала: пустая доска тогда не «запускается», а беда.
     fallen: Arc<AtomicBool>,
-    settings_path: PathBuf,
+    home: PathBuf,
 }
 
 impl tray::Owner for Desk {
@@ -220,7 +233,7 @@ impl tray::Owner for Desk {
             Choice::Quit => self.will.set(Wish::Quit),
             Choice::Settings => report(open_window()),
             Choice::Folder => {
-                let folder = Settings::load(&self.settings_path, Settings::default).folder;
+                let folder = Settings::load(&settings_path(&self.home), first_settings).folder;
                 report(system::open_folder(&folder));
             }
         }

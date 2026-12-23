@@ -5,11 +5,11 @@
   "workspaces": ["apps/window"],
   "scripts": {
     "dev": "bun run --cwd apps/window tauri dev",
-    "build": "cargo build --release -p klipin-recorder && bun run --cwd apps/window tauri build --no-bundle",
+    "build": "bun scripts/bundle.ts",
     "typecheck": "bun run --cwd apps/window typecheck",
-    "lint": "oxlint apps && cargo clippy --release --all-targets -- -D warnings",
-    "format": "oxfmt apps && cargo fmt",
-    "format:check": "oxfmt --check apps && cargo fmt --check",
+    "lint": "oxlint apps scripts && cargo clippy --release --all-targets -- -D warnings",
+    "format": "oxfmt apps scripts && cargo fmt",
+    "format:check": "oxfmt --check apps scripts && cargo fmt --check",
     "test": "cargo test --release"
   },
   "devDependencies": {

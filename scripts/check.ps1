@@ -29,7 +29,7 @@ function Start-Klipin($name, $options) {
   $folder = Join-Path $base $name
   if (Test-Path $folder) { Remove-Item $folder -Recurse }
   [void](New-Item -ItemType Directory -Force "$folder\clips")
-  $settings = @{ folder = "$folder\clips"; clipSeconds = 8; memorySeconds = 20; saveKey = 'F24'; markKey = 'F23'; cs2Kills = $false; longestClipSeconds = 10; leadSeconds = 2; voiceApp = 'ffplay.exe'; desktopFps = 60 }
+  $settings = @{ folder = "$folder\clips"; clipSeconds = 8; memorySeconds = 20; saveKey = 'F24'; markKey = 'F23'; cs2Kills = $false; longestClipSeconds = 10; leadSeconds = 2; voiceApp = 'ffplay.exe'; desktopFps = 60; notices = $false; soundVolume = 0 }
   foreach ($key in $options.Keys) { $settings[$key] = $options[$key] }
   $settings | ConvertTo-Json | Set-Content "$folder\settings.json"
   $env:KLIPIN_HOME = $folder
@@ -133,11 +133,19 @@ try {
   Set-Options $run @{ folder = "$($run.Folder)\clips\новая"; splitByGame = $false; nameTemplate = 'клип {дата}'; saveKey = 'F22' }
   Start-Sleep 1
   Send-Key 0x85 0x6D
-  Start-Sleep 2
+  Start-Sleep 4
   Send-Key 0x85 0x6D
   Start-Sleep 2
-  $names = (Get-ChildItem "$($run.Folder)\clips\новая" -Filter *.mp4).Name -join ', '
-  Assert ($names -match '^клип [\d.]+ \(2\)\.mp4, клип [\d.]+\.mp4$') "новые папка, имя и клавиша без перезапуска ($names)"
+  Send-Key 0x85 0x6D
+  Send-Key 0x85 0x6D
+  Start-Sleep 2
+  $made = Get-ChildItem "$($run.Folder)\clips\новая" -Filter *.mp4 | Sort-Object LastWriteTime
+  $names = $made.Name -join ', '
+  Assert ($names -match '^клип [\d.]+\.mp4, клип [\d.]+ \(2\)\.mp4') "новые папка, имя и клавиша без перезапуска ($names)"
+  # Обычная длина 8 секунд, между нажатиями прошло 4, до двух добавляет опорный кадр.
+  $second = Get-Length $made[1].FullName
+  Assert ($second -gt 3 -and $second -lt 6.8) "второй клип начался там, где кончился первый: $second с"
+  Assert ($made.Count -eq 3) 'два нажатия подряд дали один клип, а не пустышку'
   Assert ((Get-RecordId) -eq $record) 'запись при этом не прервалась'
   Set-Options $run @{ quality = 27 }
   Start-Sleep 3

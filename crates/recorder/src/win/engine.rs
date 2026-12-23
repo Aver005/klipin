@@ -17,6 +17,7 @@ use super::scene::{Rules, Scene};
 use super::sounds::{self, Sound};
 use super::status::{Board, Status};
 use super::system;
+use super::toast::{self, Notice, Tone};
 use super::video::{Video, VideoEvent, VideoOptions};
 use crate::alerts::{Alerts, Trouble};
 use crate::clip::{self, AudioFormat, Moment, Naming};
@@ -26,6 +27,7 @@ use crate::log;
 use crate::marks::{self, Marks, Streak};
 use crate::nal;
 use crate::settings::Settings;
+use crate::settings_path;
 
 /// После последнего убийства серия ещё немного идёт в черновик, и столько ждём клавишу.
 const AFTERMATH: i64 = 8 * SECOND;
@@ -44,6 +46,8 @@ const SETTLE: Duration = Duration::from_millis(400);
 const SLEPT: Duration = Duration::from_secs(5);
 const REPORT_PLAYING: Duration = Duration::from_secs(60);
 const REPORT_IDLE: Duration = Duration::from_secs(600);
+/// Нажал второй раз сразу после первого: новый клип был бы пустышкой.
+const FRESH: i64 = SECOND;
 /// Обрывок короче секунды рядом с настоящим клипом не нужен.
 const SCRAP: i64 = SECOND;
 
@@ -52,7 +56,20 @@ enum Message {
     Audio(usize, AudioEvent),
     Command(Command),
     Kill(i64, Kill),
-    Written { result: Result<PathBuf, String>, draft: bool },
+    Written(Written),
+}
+
+/// Чем кончилась запись одного файла.
+struct Written {
+    result: Result<Saved, String>,
+    draft: bool,
+}
+
+struct Saved {
+    path: PathBuf,
+    game: String,
+    seconds: i64,
+    bytes: u64,
 }
 
 struct Job {
@@ -72,14 +89,14 @@ pub enum Finish {
     Restart,
 }
 
-pub fn run(settings_path: PathBuf, settings: Settings, home: &Path) -> Result<Finish, String> {
+pub fn run(settings: Settings, home: &Path) -> Result<Finish, String> {
     let (tx, rx) = mpsc::channel();
     let commands = tx.clone();
     control::listen(&control::RECORD, move |command| commands.send(Message::Command(command)).is_ok())
         .map_err(|e| e.message())?;
     keys::set(buttons(&settings, &tx));
     keys::listen()?;
-    sounds::set_volume(settings.sound_volume);
+    sounds::configure(&settings, home);
     if settings.cs2_kills {
         let kills = tx.clone();
         if let Err(e) = gsi::listen(home, move |kill| drop(kills.send(Message::Kill(clock::now(), kill)))) {
@@ -88,7 +105,7 @@ pub fn run(settings_path: PathBuf, settings: Settings, home: &Path) -> Result<Fi
     } else if let Err(why) = gsi::remove_config() {
         log::write(&format!("файл в CS2 не убрался: {why}"));
     }
-    let mut engine = Engine::new(settings_path, settings, tx);
+    let mut engine = Engine::new(home.into(), settings, tx);
     let finish = engine.run(&rx).unwrap_or_else(|why| {
         // Выходим сразу: поток, зависший в драйвере, не дождался бы никто, даже сторож.
         log::write(&why);
@@ -140,7 +157,7 @@ fn on_press(tx: &Sender<Message>, command: Command) -> Action {
 }
 
 struct Engine {
-    settings_path: PathBuf,
+    home: PathBuf,
     settings: Settings,
     tx: Sender<Message>,
     board: Option<Board>,
@@ -162,6 +179,8 @@ struct Engine {
     alerts: Alerts,
     steady_since: Option<Instant>,
     pressed: Option<(Instant, i64)>,
+    /// Докуда дошёл прошлый клип.
+    saved_until: i64,
     marks: Marks,
     rules: marks::Rules,
     streak: Option<Streak>,
@@ -173,7 +192,7 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(settings_path: PathBuf, settings: Settings, tx: Sender<Message>) -> Self {
+    fn new(home: PathBuf, settings: Settings, tx: Sender<Message>) -> Self {
         // Первую дорожку плееры играют сами, поэтому впереди звук игры.
         let tracks = vec![Track::Rest(settings.voice_app.clone()), Track::Microphone, Track::Voice(settings.voice_app.clone())];
         let audio = tracks.iter().enumerate().map(|(i, track)| {
@@ -209,12 +228,13 @@ impl Engine {
             alerts: Alerts::default(),
             steady_since: None,
             pressed: None,
+            saved_until: i64::MIN,
             marks: Marks::default(),
             rules: rules(&settings),
             streak: None,
             streak_due: None,
             writing: 0,
-            settings_path,
+            home,
             shelf: Shelf::keep_tidy(draft_folders(&settings), settings.draft_days),
             settings,
             tx,
@@ -243,7 +263,7 @@ impl Engine {
                 Ok(Message::Kill(at, kill)) => self.on_kill(at, kill),
                 Ok(Message::Video(event)) => self.on_video(event),
                 Ok(Message::Audio(track, event)) => self.on_audio(track, event),
-                Ok(Message::Written { result, draft }) => self.on_written(result, draft),
+                Ok(Message::Written(written)) => self.on_written(written),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err("потоки записи остановились".into()),
             }
@@ -262,14 +282,14 @@ impl Engine {
 
     /// Применяет настройки на ходу. `true` — без перезапуска не обойтись.
     fn reload(&mut self) -> bool {
-        let new = Settings::load(&self.settings_path, || self.settings.clone());
+        let new = Settings::load(&settings_path(&self.home), || self.settings.clone());
         if self.settings.needs_restart(&new) {
             log::write("новые настройки, начинаю запись заново");
             return true;
         }
         log::write("новые настройки");
         keys::set(buttons(&new, &self.tx));
-        sounds::set_volume(new.sound_volume);
+        sounds::configure(&new, &self.home);
         self.rules = rules(&new);
         self.history.set_spool(new.folder.clone());
         self.shelf.change(draft_folders(&new), new.draft_days);
@@ -285,7 +305,7 @@ impl Engine {
                 Message::Command(Command::Save) => drop(self.pressed.get_or_insert((Instant::now(), clock::now()))),
                 Message::Video(event) => self.on_video(event),
                 Message::Audio(track, event) => self.on_audio(track, event),
-                Message::Written { result, draft } => self.on_written(result, draft),
+                Message::Written(written) => self.on_written(written),
                 Message::Command(_) | Message::Kill(..) => {}
             }
         }
@@ -294,7 +314,7 @@ impl Engine {
         self.draft_streak();
         while self.writing > 0 {
             match rx.recv() {
-                Ok(Message::Written { result, draft }) => self.on_written(result, draft),
+                Ok(Message::Written(written)) => self.on_written(written),
                 Ok(_) => {}
                 Err(_) => return,
             }
@@ -305,6 +325,11 @@ impl Engine {
         self.marks.add_manual(clock::now());
         self.history.pin(self.marks.pin(&self.rules));
         log::write("метка");
+        let detail = match self.marks.count_manual() {
+            1 => "Клип начнётся отсюда".to_string(),
+            count => format!("Уже {count}, все войдут в клип"),
+        };
+        self.notify(Tone::Marked, "Метка", &detail);
         sounds::play(Sound::Marked);
     }
 
@@ -327,7 +352,7 @@ impl Engine {
     fn keep_forgotten(&mut self) {
         if let Some(e) = self.history.take_trouble() {
             log::write(&format!("беда. метку не удержать, диск не принимает: {e}"));
-            sounds::play(Sound::Alarm);
+            self.fail("Метку не удержать", "Диск не принимает запись");
             self.draft_marked("спасаю то, что держала метка");
         }
         if self.marks.is_forgotten(clock::now(), &self.rules) {
@@ -358,20 +383,36 @@ impl Engine {
         self.write(streak.from, streak.last + AFTERMATH, true);
     }
 
-    fn on_written(&mut self, result: Result<PathBuf, String>, draft: bool) {
+    fn on_written(&mut self, Written { result, draft }: Written) {
         self.writing -= 1;
         match result {
-            Ok(path) => {
-                log::write(&format!("{} сохранён: {}", if draft { "черновик" } else { "клип" }, path.display()));
+            Ok(saved) => {
+                log::write(&format!("{} сохранён: {}", if draft { "черновик" } else { "клип" }, saved.path.display()));
+                let title = if draft { "Положил в черновики" } else { "Клип сохранён" };
+                self.notify(Tone::Saved, title, &saved.describe());
                 if !draft {
                     sounds::play(Sound::Saved);
                 }
             }
             Err(why) => {
                 log::write(&format!("беда. клип не сохранился: {why}"));
-                sounds::play(Sound::Alarm);
+                // Путь длинный и съел бы саму причину, он есть в журнале.
+                self.fail("Клип не сохранился", why.rsplit(": ").next().unwrap_or(&why));
+                // Записи нет, значит, повторить этот кусок можно.
+                self.saved_until = i64::MIN;
             }
         }
+    }
+
+    fn notify(&self, tone: Tone, title: &str, detail: &str) {
+        if self.settings.notices {
+            toast::show(Notice { tone, title: title.into(), detail: detail.into(), right: self.settings.notices_right });
+        }
+    }
+
+    fn fail(&self, title: &str, detail: &str) {
+        self.notify(Tone::Failed, title, detail);
+        sounds::play(Sound::Failed);
     }
 
     fn on_video(&mut self, event: VideoEvent) {
@@ -447,19 +488,26 @@ impl Engine {
             self.raise(Trouble::Video, "кадры не идут");
         }
         if self.alerts.should_sound(Instant::now(), system::somebody_here()) {
-            sounds::play(Sound::Alarm);
+            self.fail("Запись не идёт", self.alerts.first().unwrap_or_default());
         }
         Ok(())
     }
 
     fn save(&mut self) {
         let Some((_, to)) = self.pressed.take() else { return };
-        let from = self.marks.clip_start(to, &self.rules);
-        if !self.write(from, to, false) {
-            log::write("сохранять пока нечего");
-            sounds::play(Sound::Alarm);
+        let floor = if self.settings.continue_last { self.saved_until } else { i64::MIN };
+        let from = self.marks.clip_start(to, &self.rules).max(floor);
+        if to - from < FRESH {
+            log::write("нового с прошлого клипа ещё нет");
+            self.notify(Tone::Marked, "Уже сохранено", "Нового с прошлого клипа ещё нет");
             return;
         }
+        if !self.write(from, to, false) {
+            log::write("сохранять пока нечего");
+            self.fail("Сохранять пока нечего", "Запись только началась");
+            return;
+        }
+        self.saved_until = to;
         // Серия уже в клипе, второй раз в черновики не нужна.
         if self.streak.is_some_and(|s| s.is_inside(from, to)) {
             self.streak = None;
@@ -509,7 +557,7 @@ fn start_writer(tracks: &[Track], done: Sender<Message>) -> Sender<Job> {
             let many = job.clips.len() > 1;
             for (i, clip) in job.clips.iter().enumerate() {
                 let result = write_anywhere(&job, many.then_some(i + 1), clip, &formats);
-                if done.send(Message::Written { result, draft: job.draft }).is_err() {
+                if done.send(Message::Written(Written { result, draft: job.draft })).is_err() {
                     return;
                 }
             }
@@ -518,16 +566,26 @@ fn start_writer(tracks: &[Track], done: Sender<Message>) -> Sender<Job> {
     tx
 }
 
-fn write_anywhere(job: &Job, part: Option<usize>, clip: &Clip, formats: &[AudioFormat]) -> Result<PathBuf, String> {
+fn write_anywhere(job: &Job, part: Option<usize>, clip: &Clip, formats: &[AudioFormat]) -> Result<Saved, String> {
     let mut errors = Vec::new();
     for naming in &job.naming {
         let path = naming.free_path(&job.game, &job.at, part);
         match clip::write(&path, clip, formats) {
-            Ok(_) => return Ok(path),
+            Ok(bytes) => {
+                return Ok(Saved { path, game: job.game.clone(), seconds: clip.duration() / SECOND, bytes });
+            }
             Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
     }
     Err(errors.join("; "))
+}
+
+impl Saved {
+    /// «Counter-Strike 2 · 1:04 · 187 МБ»
+    fn describe(&self) -> String {
+        let megabytes = (self.bytes as f64 / 1e6).round().max(1.0);
+        format!("{} · {}:{:02} · {megabytes} МБ", self.game, self.seconds / 60, self.seconds % 60)
+    }
 }
 
 /// Раз в секунду обновляет состояние для окна и значка в трее.

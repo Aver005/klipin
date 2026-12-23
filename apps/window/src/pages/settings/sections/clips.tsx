@@ -1,3 +1,4 @@
+import { commands } from "@/shared/api";
 import { Choice } from "@/shared/ui/choice";
 import { Hint } from "@/shared/ui/hint";
 import { Section } from "@/shared/ui/section";
@@ -21,14 +22,18 @@ const LONGEST = [
   { value: 180, label: "3 мин" },
 ];
 
-export function Clips({ settings, onChange, onOpen, onChooseFolder }: SectionProps) {
+export function Clips({ settings, onChange, onAct, onChooseFolder }: SectionProps) {
   const { folder, splitByGame, clipSeconds, longestClipSeconds } = settings;
 
   return (
     <>
       <Section
         title="Куда сохранять"
-        action={<TextButton onClick={() => onOpen("clips")}>Открыть папку</TextButton>}
+        action={
+          <TextButton onClick={() => onAct(() => commands.openPlace("clips"))}>
+            Открыть папку
+          </TextButton>
+        }
       >
         <div className="flex items-center gap-3 rounded-xl bg-raised py-1.5 pr-1.5 pl-4">
           <p className="min-w-0 flex-1 truncate text-sm select-text" title={folder}>
@@ -49,6 +54,12 @@ export function Clips({ settings, onChange, onOpen, onChooseFolder }: SectionPro
         onChange={(on) => onChange({ splitByGame: on })}
       />
       <ClipName settings={settings} onChange={(nameTemplate) => onChange({ nameTemplate })} />
+      <Switch
+        label="Не повторять прошлый клип"
+        hint="Новый начнётся не раньше, чем закончился предыдущий. Выключи, если хочешь полную длину каждый раз."
+        checked={settings.continueLast}
+        onChange={(continueLast) => onChange({ continueLast })}
+      />
       <Section title="Обычный клип">
         <Choice
           label="Обычный клип"

@@ -61,6 +61,10 @@ impl Marks {
         self.manual.iter().min().is_some_and(|first| now - first > rules.forget)
     }
 
+    pub fn count_manual(&self) -> usize {
+        self.manual.len()
+    }
+
     pub fn last_manual(&self) -> Option<i64> {
         self.manual.iter().max().copied()
     }

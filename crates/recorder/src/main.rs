@@ -1,12 +1,13 @@
 #![windows_subsystem = "windows"]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use klipin_recorder::log;
 use klipin_recorder::settings::Settings;
 use klipin_recorder::win::engine::{self, Finish};
-use klipin_recorder::win::{control, dpi, gsi, guard, system};
+use klipin_recorder::win::{autostart, control, dpi, gsi, guard, system};
 use klipin_recorder::{first_settings, settings_path};
 use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX};
 
@@ -19,15 +20,19 @@ fn main() -> ExitCode {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match words.as_slice() {
         [] => start(home),
+        [autostart::FLAG] => {
+            autostart::remember(&home);
+            start(home)
+        }
         ["record"] => return record(home),
+        ["stop", "--wait"] => stop_and_wait(),
         // Остановить можно и запись на паузе, поэтому просим сторожа, а без него саму запись.
         ["stop"] if control::send("quit") || control::send("stop") => Ok(()),
         ["save"] | ["mark"] | ["reload"] | ["pause"] | ["resume"] if control::send(words[0]) => Ok(()),
         ["save"] | ["mark"] | ["reload"] | ["pause"] | ["resume"] | ["stop"] => Err("Клипин не запущен".into()),
-        ["autostart", "on"] => {
-            std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| system::set_autostart(Some(&exe)))
-        }
-        ["autostart", "off"] => system::set_autostart(None),
+        ["autostart", switch @ ("on" | "off")] => exe().and_then(|exe| autostart::set(&exe, *switch == "on")),
+        ["installed"] => installed(&home),
+        ["removed"] => removed(&home),
         ["cs2", "off"] => gsi::remove_config(),
         _ => Err(format!("не знаю команду «{}». {COMMANDS}", words.join(" "))),
     };
@@ -42,13 +47,52 @@ fn main() -> ExitCode {
 
 const COMMANDS: &str = "Есть: save, mark, pause, resume, stop, autostart on, autostart off, cs2 off";
 
+/// Останавливает и ждёт, пока допишется последний клип: установщику нужны свободные файлы.
+fn stop_and_wait() -> Result<(), String> {
+    const LONGEST: Duration = Duration::from_secs(25);
+    let started = Instant::now();
+    let is_alive = || control::is_heard("quit") || control::is_heard("stop");
+    while is_alive() {
+        if started.elapsed() > LONGEST {
+            return Err("Клипин не остановился вовремя".into());
+        }
+        let _ = control::send("quit") || control::send("stop");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+/// Есть этот файл — программа уже стояла, и выбор владельца про автозапуск трогать нельзя.
+const INSTALLED: &str = "installed";
+
+fn exe() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| e.to_string())
+}
+
+/// Зовёт установщик, когда всё уже на месте.
+fn installed(home: &Path) -> Result<(), String> {
+    let marker = home.join(INSTALLED);
+    // Обновление могло сменить папку программы, тогда путь в автозапуске надо переписать.
+    if !marker.exists() || autostart::is_listed() {
+        autostart::set(&exe()?, true)?;
+    }
+    std::fs::write(&marker, "").map_err(|e| e.to_string())
+}
+
+/// Зовёт удаление: убираем следы, которых установщик не знает.
+fn removed(home: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_file(home.join(INSTALLED));
+    autostart::set(&exe()?, false)?;
+    gsi::remove_config()
+}
+
 fn start(home: PathBuf) -> Result<(), String> {
     if !control::claim("guard").map_err(|e| e.message())? {
         // Второй запуск означает «покажи программу».
         return guard::open_window();
     }
     dpi::use_real_pixels().map_err(|e| e.message())?;
-    guard::run(settings_path(&home))
+    guard::run(home)
 }
 
 fn record(home: PathBuf) -> ExitCode {
@@ -73,8 +117,7 @@ fn try_record(home: PathBuf) -> Result<Finish, String> {
     }
     dpi::use_real_pixels().map_err(|e| e.message())?;
     system::raise_priority();
-    let path = settings_path(&home);
-    let settings = Settings::load(&path, first_settings);
+    let settings = Settings::load(&settings_path(&home), first_settings);
     log::write("запись запущена");
-    engine::run(path, settings, &home)
+    engine::run(settings, &home)
 }

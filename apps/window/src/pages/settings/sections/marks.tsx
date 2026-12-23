@@ -1,3 +1,4 @@
+import { commands } from "@/shared/api";
 import { Hint } from "@/shared/ui/hint";
 import { Section } from "@/shared/ui/section";
 import { Stepper } from "@/shared/ui/stepper";
@@ -6,7 +7,7 @@ import { TextButton } from "@/shared/ui/text-button";
 
 import type { SectionProps } from "./types";
 
-export function Marks({ settings, onChange, onOpen }: SectionProps) {
+export function Marks({ settings, onChange, onAct }: SectionProps) {
   return (
     <>
       <Section title="Запас перед меткой">
@@ -28,7 +29,11 @@ export function Marks({ settings, onChange, onOpen }: SectionProps) {
       />
       <Section
         title="Черновики"
-        action={<TextButton onClick={() => onOpen("drafts")}>Открыть папку</TextButton>}
+        action={
+          <TextButton onClick={() => onAct(() => commands.openPlace("drafts"))}>
+            Открыть папку
+          </TextButton>
+        }
       >
         <Hint>Сюда попадает то, что ты забыл сохранить сам.</Hint>
         <div className="space-y-2 pt-1">

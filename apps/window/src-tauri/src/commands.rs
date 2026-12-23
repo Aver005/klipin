@@ -2,17 +2,23 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 use klipin_recorder::clip::{Moment, Naming};
 use klipin_recorder::settings::Settings;
+use klipin_recorder::tones::TONES;
+use klipin_recorder::win::autostart::{self, Autostart};
 use klipin_recorder::win::keys::Key;
 use klipin_recorder::win::status::{self, Status};
-use klipin_recorder::win::{control, drafts, screens, system};
+use klipin_recorder::win::toast::{self, Notice, Tone};
+use klipin_recorder::win::{control, drafts, screens, sounds, system};
 use klipin_recorder::{first_settings, home, settings_path};
 use serde::{Deserialize, Serialize};
-use tauri::WebviewWindow;
+use tauri::async_runtime::spawn_blocking;
+use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::{State, WebviewWindow};
 
-use crate::folder_dialog;
+use crate::dialogs;
 
 type Reply<T> = Result<T, String>;
 
@@ -24,10 +30,26 @@ pub struct Screen {
 }
 
 #[derive(Serialize)]
+pub struct AutostartView {
+    state: Autostart,
+    /// Когда Windows запускала нас сама.
+    last: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct SoundView {
+    /// Как записать в настройки.
+    id: String,
+    title: String,
+    own: bool,
+}
+
+#[derive(Serialize)]
 pub struct View {
     settings: Settings,
-    autostart: bool,
+    autostart: AutostartView,
     screens: Vec<Screen>,
+    sounds: Vec<SoundView>,
 }
 
 #[derive(Deserialize)]
@@ -45,7 +67,22 @@ fn load() -> Settings {
 #[tauri::command]
 pub fn view() -> View {
     let screens = screens::list().into_iter().map(|((width, height), primary)| Screen { width, height, primary });
-    View { settings: load(), autostart: system::has_autostart(), screens: screens.collect() }
+    View { settings: load(), autostart: autostart(), screens: screens.collect(), sounds: sounds() }
+}
+
+#[tauri::command]
+pub fn autostart() -> AutostartView {
+    let state = program().map_or(Autostart::Off, |program| autostart::state(&program));
+    AutostartView { state, last: autostart::last(&home()) }
+}
+
+fn sounds() -> Vec<SoundView> {
+    let ready = TONES.iter().map(|tone| SoundView { id: tone.id.into(), title: tone.title.into(), own: false });
+    let own = sounds::own(&home()).into_iter().map(|id| {
+        let title = id.split_once(':').map_or("", |(_, name)| name).to_string();
+        SoundView { id, title, own: true }
+    });
+    ready.chain(own).collect()
 }
 
 #[tauri::command]
@@ -78,8 +115,75 @@ pub fn example(settings: Settings) -> PathBuf {
 #[tauri::command]
 pub async fn choose_folder(window: WebviewWindow) -> Reply<Option<PathBuf>> {
     let owner = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
-    let picked = tauri::async_runtime::spawn_blocking(move || folder_dialog::pick(owner, &load().folder)).await;
+    let picked = spawn_blocking(move || dialogs::pick_folder(owner, &load().folder)).await;
     picked.map_err(|e| e.to_string())?
+}
+
+/// Файл, который Windows не поняла: окно попробует расшифровать его само.
+#[derive(Default)]
+pub struct Foreign(Mutex<Option<PathBuf>>);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum Added {
+    Cancelled,
+    Done { id: String },
+    Foreign,
+}
+
+#[tauri::command]
+pub async fn add_sound(window: WebviewWindow, foreign: State<'_, Foreign>) -> Reply<Added> {
+    let owner = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    let tried = spawn_blocking(move || {
+        let Some(file) = dialogs::pick_sound(owner)? else { return Ok(None) };
+        let id = sounds::import(&file, &home());
+        Ok::<_, String>(Some((file, id)))
+    });
+    Ok(match tried.await.map_err(|e| e.to_string())?? {
+        None => Added::Cancelled,
+        Some((_, Ok(id))) => Added::Done { id },
+        Some((file, Err(_))) => {
+            *foreign.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(file);
+            Added::Foreign
+        }
+    })
+}
+
+/// Содержимое файла, выбранного последним. Другие файлы окну не отдаём.
+#[tauri::command]
+pub fn foreign_sound(foreign: State<Foreign>) -> Reply<Response> {
+    const LARGEST: u64 = 100_000_000;
+    let file = foreign.0.lock().unwrap_or_else(PoisonError::into_inner).clone().ok_or("файл не выбран")?;
+    if std::fs::metadata(&file).map_err(|e| e.to_string())?.len() > LARGEST {
+        return Err("файл слишком большой для сигнала".into());
+    }
+    std::fs::read(&file).map(Response::new).map_err(|e| e.to_string())
+}
+
+/// Принимает от окна отсчёты расшифрованного файла: стерео, 48 кГц, 16 бит.
+#[tauri::command]
+pub fn store_sound(request: Request, foreign: State<Foreign>) -> Reply<String> {
+    let InvokeBody::Raw(bytes) = request.body() else { return Err("ждал звук, пришло другое".into()) };
+    let file = foreign.0.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or("файл не выбран")?;
+    let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect();
+    sounds::store(&sounds::name_of(&file), &samples, &home())
+}
+
+#[tauri::command]
+pub fn remove_sound(id: String) -> Reply<()> {
+    sounds::forget(&id, &home())
+}
+
+#[tauri::command]
+pub fn play_sound(id: String, volume: u8) {
+    sounds::preview(&id, volume, &home());
+}
+
+/// Показывает плашку для примера, прямо из окна.
+#[tauri::command]
+pub fn show_notice(right: bool) {
+    let (title, detail) = ("Клип сохранён".into(), "Counter-Strike 2 · 1:04 · 187 МБ".into());
+    toast::show(Notice { tone: Tone::Saved, title, detail, right });
 }
 
 #[tauri::command]
@@ -99,16 +203,21 @@ fn program() -> Reply<PathBuf> {
 
 #[tauri::command]
 pub fn set_autostart(on: bool) -> Reply<()> {
-    let program = program()?;
-    system::set_autostart(on.then_some(program.as_path()))
+    autostart::set(&program()?, on)
 }
 
 /// Снимает паузу, а если программы нет совсем, запускает её.
 #[tauri::command]
 pub fn turn_on() -> Reply<()> {
-    if control::send("resume") {
-        return Ok(());
-    }
+    if control::send("resume") { Ok(()) } else { start_program() }
+}
+
+/// Открыли окно из «Пуска» — значит, хотят, чтобы Клипин работал.
+pub fn ensure_running() -> Reply<()> {
+    if control::is_heard("quit") { Ok(()) } else { start_program() }
+}
+
+fn start_program() -> Reply<()> {
     let program = program()?;
     Command::new(&program).spawn().map(drop).map_err(|e| format!("{}: {e}", program.display()))
 }
