@@ -7,3 +7,4 @@
 *.264 binary
 *.265 binary
 *.obu binary
+*.cmd text eol=crlf
