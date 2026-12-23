@@ -1,0 +1,145 @@
+//! Настройки в JSON. Битый файл откладываем в сторону и живём на умолчаниях: запись важнее.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::log;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    /// Куда складывать клипы, внутри будет папка на каждую игру.
+    pub folder: PathBuf,
+    pub clip_seconds: u32,
+    pub memory_seconds: u32,
+    pub max_memory_mb: u32,
+    pub save_key: String,
+    pub game_fps: u32,
+    pub desktop_fps: u32,
+    /// Меньше число — лучше картинка и больше файл. 23 на глаз не отличить от оригинала.
+    pub quality: u8,
+    /// Номер монитора, `null` — главный.
+    pub screen: Option<usize>,
+    /// Брать кадр из драйвера NVIDIA. `false` — сразу запасной захват Windows.
+    pub driver_capture: bool,
+    /// Программа, чей звук идёт отдельной дорожкой.
+    pub voice_app: String,
+    /// Всегда считать игрой, даже в окне.
+    pub games: Vec<String>,
+    /// Никогда не считать игрой, даже на весь экран.
+    pub not_games: Vec<String>,
+}
+
+const NOT_GAMES: [&str; 14] = [
+    "explorer.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "opera.exe",
+    "brave.exe",
+    "browser.exe",
+    "vlc.exe",
+    "mpc-hc64.exe",
+    "obs64.exe",
+    "discord.exe",
+    "telegram.exe",
+    "LockApp.exe",
+    "ShareX.exe",
+];
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            folder: std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Videos"),
+            clip_seconds: 90,
+            memory_seconds: 300,
+            max_memory_mb: 3000,
+            save_key: "Numpad5".into(),
+            game_fps: 60,
+            desktop_fps: 30,
+            quality: 23,
+            screen: None,
+            driver_capture: true,
+            voice_app: "Discord.exe".into(),
+            games: vec!["javaw.exe".into()],
+            not_games: NOT_GAMES.map(String::from).to_vec(),
+        }
+    }
+}
+
+impl Settings {
+    /// Читает настройки, а при первом запуске создаёт их со значениями из `first`.
+    pub fn load(path: &Path, first: impl FnOnce() -> Settings) -> Settings {
+        let settings = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                log::write(&format!("настройки не читаются, беру обычные: {e}"));
+                let _ = fs::rename(path, path.with_extension("broken"));
+                first()
+            }),
+            Err(_) => first(),
+        }
+        .sane();
+        if !path.exists() {
+            if let Err(e) = settings.save(path) {
+                log::write(&format!("настройки не сохранились: {e}"));
+            }
+        }
+        settings
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let draft = path.with_extension("tmp");
+        fs::write(&draft, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(draft, path)
+    }
+
+    /// Опечатка в файле не должна оставить без записи.
+    fn sane(mut self) -> Self {
+        self.game_fps = self.game_fps.clamp(24, 240);
+        self.desktop_fps = self.desktop_fps.clamp(5, self.game_fps);
+        self.quality = self.quality.clamp(15, 40);
+        self.clip_seconds = self.clip_seconds.clamp(5, 3600);
+        self.memory_seconds = self.memory_seconds.clamp(self.clip_seconds + 10, 7200);
+        self.max_memory_mb = self.max_memory_mb.clamp(200, 16_000);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_run_writes_the_file_and_later_runs_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let first = Settings { clip_seconds: 45, ..Default::default() };
+        assert_eq!(Settings::load(&path, || first.clone()), first);
+        assert_eq!(Settings::load(&path, Settings::default), first);
+    }
+
+    #[test]
+    fn a_broken_file_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{ не json").unwrap();
+        assert_eq!(Settings::load(&path, Settings::default), Settings::default());
+        assert!(path.with_extension("broken").exists());
+    }
+
+    #[test]
+    fn missing_and_wild_values_are_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{ "gameFps": 0, "clipSeconds": 600, "memorySeconds": 5 }"#).unwrap();
+        let s = Settings::load(&path, Settings::default);
+        assert_eq!((s.game_fps, s.memory_seconds), (24, 610));
+        assert_eq!(s.save_key, "Numpad5");
+    }
+}

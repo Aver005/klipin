@@ -1,10 +1,11 @@
-//! An MP4 (ISO BMFF) writer for H.264, HEVC and AV1 video and AAC audio tracks.
+//! An MP4 (ISO BMFF) writer for H.264 and HEVC video and AAC audio tracks.
 //!
 //! Samples are written into one `mdat` as they arrive, so a long recording never sits in memory;
 //! the sample tables (`moov`) are written at the end and the `mdat` size patched in. Tracks that
 //! start later than the first one get an edit list, so audio and video stay in sync however the
-//! clip was cut. Every video sample entry says BT.709 limited range (`colr nclx`), which is what
-//! the encoder input is converted to.
+//! clip was cut. Video samples come in decoding order; pictures shown in another order (B frames)
+//! get composition offsets. Every video sample entry says BT.709 primaries with the BT.601 matrix
+//! (`colr nclx`): that is how the driver converts the screen.
 
 use std::io::{self, Seek, SeekFrom, Write};
 
@@ -12,7 +13,6 @@ use std::io::{self, Seek, SeekFrom, Write};
 pub enum VideoCodec {
     H264,
     Hevc,
-    Av1,
 }
 
 impl VideoCodec {
@@ -20,7 +20,6 @@ impl VideoCodec {
         match self {
             VideoCodec::H264 => b"avc1",
             VideoCodec::Hevc => b"hvc1",
-            VideoCodec::Av1 => b"av01",
         }
     }
 
@@ -28,14 +27,13 @@ impl VideoCodec {
         match self {
             VideoCodec::H264 => b"avcC",
             VideoCodec::Hevc => b"hvcC",
-            VideoCodec::Av1 => b"av1C",
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrackKind {
-    /// `config` is the `avcC`, `hvcC` or `av1C` record.
+    /// `config` is the `avcC` or `hvcC` record.
     Video { codec: VideoCodec, width: u16, height: u16, config: Vec<u8> },
     /// `asc` is the AAC `AudioSpecificConfig`.
     Audio { rate: u32, channels: u16, asc: Vec<u8>, bitrate: u32 },
@@ -65,12 +63,27 @@ impl TrackSpec {
 pub const TICKS_PER_SECOND: i64 = 10_000_000;
 const MOVIE_TIMESCALE: u64 = 1000;
 
+/// When a sample is shown and when it is decoded, in 100 ns ticks.
+#[derive(Clone, Copy, Debug)]
+pub struct Stamp {
+    pub pts: i64,
+    pub dts: i64,
+}
+
+/// Samples shown in the order they are decoded.
+impl From<i64> for Stamp {
+    fn from(pts: i64) -> Self {
+        Stamp { pts, dts: pts }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SampleRec {
     offset: u64,
     size: u32,
-    /// Presentation time in the track's timescale.
+    /// Times in the track's timescale.
     pts: i64,
+    dts: i64,
     key: bool,
 }
 
@@ -79,6 +92,25 @@ struct TrackState {
     samples: Vec<SampleRec>,
     /// Duration of the last sample, when nothing follows it.
     last_duration: u32,
+}
+
+impl TrackState {
+    fn first_shown(&self) -> Option<i64> {
+        self.samples.iter().map(|s| s.pts).min()
+    }
+
+    /// How far composition is shifted so that no sample is shown before it is decoded.
+    fn reorder_shift(&self) -> i64 {
+        self.samples.iter().map(|s| s.dts - s.pts).max().unwrap_or(0).max(0)
+    }
+
+    /// Where presentation starts on the media timeline (decoding of the first sample is zero).
+    fn media_start(&self) -> i64 {
+        match (self.first_shown(), self.samples.first()) {
+            (Some(shown), Some(first)) => shown - first.dts + self.reorder_shift(),
+            _ => 0,
+        }
+    }
 }
 
 pub struct Mp4Writer<W: Write + Seek> {
@@ -128,7 +160,6 @@ impl<W: Write + Seek> Mp4Writer<W> {
                 brands.push(match codec {
                     VideoCodec::H264 => b"avc1",
                     VideoCodec::Hevc => b"hvc1",
-                    VideoCodec::Av1 => b"av01",
                 });
             }
         }
@@ -152,18 +183,19 @@ impl<W: Write + Seek> Mp4Writer<W> {
         })
     }
 
-    /// Appends a sample. `pts` is in 100 ns ticks on a clock shared by all tracks; samples of one
-    /// track must come in presentation order.
-    pub fn write_sample(&mut self, track: usize, pts: i64, data: &[u8], key: bool) -> io::Result<()> {
+    /// Appends a sample. Times are 100 ns ticks on a clock shared by all tracks; samples of one
+    /// track must come in decoding order.
+    pub fn write_sample(&mut self, track: usize, at: impl Into<Stamp>, data: &[u8], key: bool) -> io::Result<()> {
+        let at = at.into();
         let t = self.tracks.get_mut(track).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no such track"))?;
-        let ts_pts = ticks_to(pts, t.spec.timescale());
+        let (pts, dts) = (ticks_to(at.pts, t.spec.timescale()), ticks_to(at.dts, t.spec.timescale()));
         if let Some(last) = t.samples.last() {
-            if ts_pts <= last.pts {
+            if dts <= last.dts {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "samples must have increasing timestamps"));
             }
         }
         self.out.write_all(data)?;
-        t.samples.push(SampleRec { offset: self.pos, size: data.len() as u32, pts: ts_pts, key });
+        t.samples.push(SampleRec { offset: self.pos, size: data.len() as u32, pts, dts, key });
         self.pos += data.len() as u64;
         Ok(())
     }
@@ -176,7 +208,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
         }
     }
 
-    /// Sets a video track's codec configuration (`avcC`, `hvcC`, `av1C`) when it is only known
+    /// Sets a video track's codec configuration (`avcC`, `hvcC`) when it is only known
     /// after the first keyframe, as in a live recording. Written by `finish`.
     pub fn set_video_config(&mut self, track: usize, cfg: Vec<u8>) {
         if let Some(TrackState { spec: TrackSpec { kind: TrackKind::Video { config, .. }, .. }, .. }) = self.tracks.get_mut(track)
@@ -203,7 +235,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
 
     fn durations(t: &TrackState) -> Vec<u32> {
         let s = &t.samples;
-        let mut d: Vec<u32> = s.windows(2).map(|w| (w[1].pts - w[0].pts) as u32).collect();
+        let mut d: Vec<u32> = s.windows(2).map(|w| (w[1].dts - w[0].dts) as u32).collect();
         if !s.is_empty() {
             let last = if t.last_duration > 0 {
                 t.last_duration
@@ -222,7 +254,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
     fn moov(&self) -> Vec<u8> {
         // The track that starts first defines time zero; the others start later by an edit.
         let start_ticks: Vec<Option<f64>> =
-            self.tracks.iter().map(|t| t.samples.first().map(|s| s.pts as f64 / t.spec.timescale() as f64)).collect();
+            self.tracks.iter().map(|t| t.first_shown().map(|pts| pts as f64 / t.spec.timescale() as f64)).collect();
         let zero = start_ticks.iter().flatten().cloned().fold(f64::INFINITY, f64::min);
         let zero = if zero.is_finite() { zero } else { 0.0 };
         let mut traks = Vec::new();
@@ -282,14 +314,18 @@ impl<W: Write + Seek> Mp4Writer<W> {
         let default = t.spec.is_video() || first_audio == Some(id as usize - 1);
         let tkhd = full(b"tkhd", 1, if default { 3 } else { 1 }, &tkhd);
 
-        let edts = if delay > 0 {
-            let mut e = 2u32.to_be_bytes().to_vec();
-            e.extend_from_slice(&delay.to_be_bytes());
-            e.extend_from_slice(&(-1i64).to_be_bytes());
-            e.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-            e.extend_from_slice(&track_movie.to_be_bytes());
-            e.extend_from_slice(&0i64.to_be_bytes());
-            e.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        let media_start = t.media_start();
+        let edts = if delay > 0 || media_start > 0 {
+            let mut edits = vec![(track_movie, media_start)];
+            if delay > 0 {
+                edits.insert(0, (delay, -1));
+            }
+            let mut e = (edits.len() as u32).to_be_bytes().to_vec();
+            for (length, from) in edits {
+                e.extend_from_slice(&length.to_be_bytes());
+                e.extend_from_slice(&from.to_be_bytes());
+                e.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            }
             bx(b"edts", &full(b"elst", 1, 0, &e))
         } else {
             Vec::new()
@@ -339,9 +375,9 @@ impl<W: Write + Seek> Mp4Writer<W> {
                 v.extend_from_slice(&0x0018u16.to_be_bytes());
                 v.extend_from_slice(&(-1i16).to_be_bytes());
                 v.extend(bx(codec.config_box(), config));
-                // BT.709 primaries, transfer and matrix, limited range.
+                // BT.709 primaries and transfer, BT.601 matrix, limited range: as in the bitstream.
                 let mut colr = b"nclx".to_vec();
-                colr.extend_from_slice(&[0, 1, 0, 1, 0, 1, 0]);
+                colr.extend_from_slice(&[0, 1, 0, 1, 0, 6, 0]);
                 v.extend(bx(b"colr", &colr));
                 bx(codec.sample_entry(), &v)
             }
@@ -377,6 +413,15 @@ impl<W: Write + Seek> Mp4Writer<W> {
         let stts = full(b"stts", 0, 0, &stts);
 
         let mut parts = vec![stsd, stts];
+        if t.samples.iter().any(|s| s.pts != s.dts) {
+            let shift = t.reorder_shift();
+            let mut b = (t.samples.len() as u32).to_be_bytes().to_vec();
+            for s in &t.samples {
+                b.extend_from_slice(&1u32.to_be_bytes());
+                b.extend_from_slice(&((s.pts - s.dts + shift) as u32).to_be_bytes());
+            }
+            parts.push(full(b"ctts", 0, 0, &b));
+        }
         if t.spec.is_video() && t.samples.iter().any(|s| !s.key) {
             let keys: Vec<u32> = t.samples.iter().enumerate().filter(|(_, s)| s.key).map(|(i, _)| i as u32 + 1).collect();
             let mut b = (keys.len() as u32).to_be_bytes().to_vec();

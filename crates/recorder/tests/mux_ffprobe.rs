@@ -1,4 +1,4 @@
-//! Muxes real encoder output (the fixtures, made by ffmpeg's libx264, libx265, libaom and AAC
+//! Muxes real encoder output (the fixtures, made by ffmpeg's libx264, libx265 and AAC
 //! encoders) with klipin's MP4 writer and has ffprobe and ffmpeg check the result: codec, size,
 //! frame count, duration, keyframes, audio, and a full decode without errors. Skipped when
 //! ffprobe is not on PATH.
@@ -6,8 +6,8 @@
 use std::io::Cursor;
 use std::process::Command;
 
-use klipin_recorder::mp4::{Mp4Writer, TrackKind, TrackSpec, VideoCodec};
-use klipin_recorder::{aac, av1, nal};
+use klipin_recorder::mp4::{Mp4Writer, Stamp, TrackKind, TrackSpec, VideoCodec};
+use klipin_recorder::{aac, nal};
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -132,22 +132,6 @@ fn hevc_and_aac() {
 }
 
 #[test]
-fn av1_and_aac() {
-    let data = fixture("av1.obu");
-    let mut seq = None;
-    let samples: Vec<(Vec<u8>, bool)> = av1::temporal_units(&data)
-        .unwrap()
-        .iter()
-        .map(|tu| {
-            let s = av1::to_sample(tu, &mut seq).unwrap();
-            (s.data, s.keyframe)
-        })
-        .collect();
-    let (h, obu) = seq.unwrap();
-    check("av1.mp4", &write(VideoCodec::Av1, samples, av1::av1c(&h, &obu), 0), "av1");
-}
-
-#[test]
 fn audio_that_starts_later_is_delayed_by_an_edit_list() {
     let data = fixture("h264.264");
     let mut params = nal::ParamSets::default();
@@ -168,4 +152,33 @@ fn audio_that_starts_later_is_delayed_by_an_edit_list() {
     };
     let start: f64 = t.trim().parse().unwrap();
     assert!((start - 0.5).abs() < 0.005, "audio starts at {start}");
+}
+
+/// Кадры с B-кадрами лежат в порядке декодирования, а показываться должны по времени и с нуля.
+#[test]
+fn reordered_frames_are_shown_in_time() {
+    let kind = TrackKind::Video { codec: VideoCodec::Hevc, width: 320, height: 180, config: hevc_config() };
+    let mut w = Mp4Writer::new(Cursor::new(Vec::new()), vec![TrackSpec { kind, name: "screen".into() }]).unwrap();
+    let frame = 10_000_000 / 60;
+    // I0 P3 B1 B2 P6 B4 B5
+    for (decoded, shown) in [0, 3, 1, 2, 6, 4, 5].into_iter().enumerate() {
+        w.write_sample(0, Stamp { pts: shown * frame, dts: decoded as i64 * frame }, &[0, 0, 0, 1, 2], decoded == 0).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.mp4");
+    std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
+    let Some(times) = ffprobe(&path, &["-show_entries", "packet=pts_time", "-of", "csv=p=0"]) else {
+        eprintln!("SKIPPED: ffprobe not found");
+        return;
+    };
+    let shown: Vec<i64> = times.lines().map(|t| (t.trim_matches(',').parse::<f64>().unwrap() * 60.0).round() as i64).collect();
+    assert_eq!(shown, [0, 3, 1, 2, 6, 4, 5]);
+}
+
+fn hevc_config() -> Vec<u8> {
+    let mut params = nal::ParamSets::default();
+    for unit in access_units(nal::Codec::Hevc, &fixture("hevc.265")) {
+        nal::to_sample(nal::Codec::Hevc, &unit, &mut params);
+    }
+    nal::hvcc(&params).unwrap()
 }

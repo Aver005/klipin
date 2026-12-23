@@ -1,0 +1,64 @@
+//! Мелочи Windows: автозапуск, папка ShadowPlay, приоритет и отсутствие хозяина.
+
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
+use windows::Win32::System::Registry::{
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY,
+};
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const NAME: PCWSTR = w!("Klipin");
+const SHADOWPLAY: PCWSTR = w!(r"Software\NVIDIA Corporation\Global\ShadowPlay\NVSPCAPS");
+
+fn check(status: WIN32_ERROR) -> Result<(), String> {
+    status.ok().map_err(|e| e.message())
+}
+
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    if !on {
+        let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) };
+        return if status == ERROR_FILE_NOT_FOUND { Ok(()) } else { check(status) };
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let line = HSTRING::from(format!("\"{}\"", exe.display()));
+    let bytes = (line.len() as u32 + 1) * 2;
+    check(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(line.as_ptr().cast()), bytes) })
+}
+
+/// Куда складывал клипы ShadowPlay: при первом запуске продолжаем там же.
+pub fn shadowplay_folder() -> Option<String> {
+    let mut buffer = [0u16; 520];
+    let mut bytes = std::mem::size_of_val(&buffer) as u32;
+    let out = Some(buffer.as_mut_ptr().cast());
+    let status = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, SHADOWPLAY, w!("DefaultPathW"), RRF_RT_REG_BINARY, None, out, Some(&mut bytes))
+    };
+    check(status).ok()?;
+    let end = buffer.iter().position(|&c| c == 0)?;
+    Some(String::from_utf16_lossy(&buffer[..end])).filter(|path| !path.is_empty())
+}
+
+/// Чуть выше игры: наших дел мало, но ждать очереди к процессору они не могут.
+pub fn raise_priority() {
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+}
+
+/// За компом кто-то есть: мышь или клавиатуру трогали в последнюю минуту.
+pub fn somebody_here() -> bool {
+    const AWAY_MS: u32 = 60_000;
+    idle_ms() < AWAY_MS
+}
+
+fn idle_ms() -> u32 {
+    let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        if GetLastInputInfo(&mut last).as_bool() {
+            GetTickCount().wrapping_sub(last.dwTime)
+        } else {
+            0
+        }
+    }
+}

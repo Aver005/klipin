@@ -1,123 +1,68 @@
+#![windows_subsystem = "windows"]
+
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use klipin_recorder::args::{self, Command};
-
-const HELP: &str = "\
-klipin: a replay buffer and screen recorder for Windows
-
-usage:
-  klipin -w screen -f 60 -a default_output -r 60 -o FOLDER     replay buffer: keep the last 60 s, save with Ctrl+Alt+F10
-  klipin -w screen -f 60 -a default_output -o FILE.mp4          record until Ctrl+C (or -t SECONDS)
-  klipin save | record | stop                                   control a running replay buffer
-  klipin --list-capture-options | --list-application-audio | --list-encoders
-  klipin --nvfbc-status | --nvfbc-enable | --nvfbc-disable           NvFBC state (enable/disable need administrator)
-
-options (as in gpu-screen-recorder):
-  -w screen|screen:N|focused|window:TITLE|hwnd:0xHANDLE|process:NAME|PID
-                     what to capture (default screen: the primary monitor); with NvFBC a window or a process
-                     is captured as its process presents: the game alone, focused or not
-  -f FPS             frame rate (default 60)
-  -k h264|hevc|av1   codec (default h264)
-  -bm cbr|vbr|qp     bitrate mode (default vbr)
-  -q PRESET|NUMBER   low, medium, high, very_high (default), ultra; or kbit/s (cbr, vbr) or 0-100 (qp)
-  -a SOURCE          an audio track: default_output, default_input, app:NAME or app:PID; repeat for more tracks
-  -r SECONDS         replay buffer length; without it klipin records to -o FILE
-  -o PATH            output file (recording) or folder (replay; default: your Videos folder)
-  -s WxH             output size (default: the captured size)
-  -c mp4             container (only mp4)
-  -cursor yes|no     capture the mouse cursor (default yes)
-  -fm cfr|vfr        constant or variable frame rate (default cfr)
-  -gop SECONDS       keyframe interval, the precision of a saved clip's start (default 1)
-  -capture auto|nvfbc|wgc|dxgi  auto (default): NvFBC on NVIDIA GPUs, else Windows Graphics Capture;
-                     dxgi is DXGI Desktop Duplication (screens only)
-  -ram-limit MB      cap the replay buffer's memory
-  -hotkey-save KEYS  default ctrl+alt+f10 (ShadowPlay uses alt+f10)
-  -hotkey-record KEYS  default ctrl+alt+f9
-  -t SECONDS         stop after this long
-  -gpu N             capture and encode on this adapter (see --list-encoders)
-  -v yes|no          print frame statistics every second
-";
+use klipin_recorder::log;
+use klipin_recorder::settings::Settings;
+use klipin_recorder::win::{control, dpi, engine, guard, system};
+use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args::parse(&args) {
-        Ok(cmd) => match run(cmd) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("klipin: {e}");
-                ExitCode::from(1)
-            }
-        },
-        Err(e) => {
-            eprintln!("klipin: {e}");
-            ExitCode::from(2)
+    let home = home();
+    if let Err(e) = log::open(&home.join("klipin.log")) {
+        eprintln!("журнал не открылся: {e}");
+    }
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match words.as_slice() {
+        [] => start(),
+        ["record"] => record(home),
+        ["save"] | ["stop"] if control::send(words[0]) => Ok(()),
+        ["save"] | ["stop"] => Err("Клипин не запущен".into()),
+        ["autostart", "on"] => system::set_autostart(true),
+        ["autostart", "off"] => system::set_autostart(false),
+        _ => Err(format!("не знаю команду «{}». Есть: save, stop, autostart on, autostart off", words.join(" "))),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            log::write(&why);
+            ExitCode::FAILURE
         }
     }
 }
 
-#[cfg(not(windows))]
-fn run(_: Command) -> Result<(), String> {
-    Err("klipin runs on Windows only".into())
+/// Папка с настройками и журналом. `KLIPIN_HOME` нужен проверкам, чтобы не трогать настоящую.
+fn home() -> PathBuf {
+    let path = |name| std::env::var_os(name).map(PathBuf::from);
+    path("KLIPIN_HOME").or_else(|| path("LOCALAPPDATA").map(|p| p.join("Klipin"))).unwrap_or_default()
 }
 
-#[cfg(windows)]
-fn run(cmd: Command) -> Result<(), String> {
-    use klipin_recorder::win::{audio, capture, control, d3d, dpi, encoder, recorder};
-    dpi::use_real_pixels().map_err(|e| format!("DPI: {}", e.message()))?;
-    match cmd {
-        Command::Help => print!("{HELP}"),
-        Command::Version => println!("klipin {}", env!("CARGO_PKG_VERSION")),
-        Command::Control(action) => {
-            if !control::signal(action) {
-                return Err("no replay buffer is running".into());
-            }
-        }
-        Command::ListCaptureOptions => {
-            println!("screens:");
-            for (i, m) in capture::monitors().iter().enumerate() {
-                println!(
-                    "  screen:{i}  {}x{} at {},{}{}  {}",
-                    m.rect.2,
-                    m.rect.3,
-                    m.rect.0,
-                    m.rect.1,
-                    if m.primary { " (primary)" } else { "" },
-                    m.name
-                );
-            }
-            println!("windows:");
-            for (h, t) in capture::windows() {
-                println!("  hwnd:0x{h:x}  {t}");
-            }
-        }
-        Command::ListAudio => {
-            println!("default_output   what the default speakers or headphones play");
-            println!("default_input    the default microphone");
-            println!("app:NAME         one program and its child processes, for example app:game.exe or app:1234");
-            let _ = audio::find_process("");
-        }
-        Command::ListEncoders => {
-            for (i, a) in d3d::adapters().map_err(|e| e.message().to_string())? {
-                println!("gpu {i}: {a}");
-            }
-            let list = encoder::list();
-            if list.is_empty() {
-                println!("no hardware encoders found");
-            }
-            for e in list {
-                println!("  {:<5} {}", format!("{:?}", e.codec).to_lowercase(), e.name);
-            }
-        }
-        Command::NvfbcStatus => {
-            for line in klipin_recorder::win::nvfbc::probe() {
-                println!("{line}");
-            }
-        }
-        Command::NvfbcEnable(on) => {
-            klipin_recorder::win::nvfbc::enable(on).map_err(|e| format!("{e} (run as administrator)"))?;
-            println!("NvFBC {} in the driver", if on { "enabled" } else { "disabled" });
-        }
-        Command::Run(o) => recorder::run(o)?,
+fn start() -> Result<(), String> {
+    if !control::claim("guard").map_err(|e| e.message())? {
+        return Err("Клипин уже запущен".into());
     }
-    Ok(())
+    guard::run()
+}
+
+fn record(home: PathBuf) -> Result<(), String> {
+    // Поток упал — падаем целиком: сторож поднимет, а полуживая запись хуже никакой.
+    std::panic::set_hook(Box::new(|info| {
+        log::write(&format!("сбой: {info}"));
+        std::process::exit(101);
+    }));
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    if !control::claim("record").map_err(|e| e.message())? {
+        return Err("запись уже идёт".into());
+    }
+    dpi::use_real_pixels().map_err(|e| e.message())?;
+    system::raise_priority();
+    let settings = Settings::load(&home.join("settings.json"), || {
+        let folder = system::shadowplay_folder().map(PathBuf::from);
+        let usual = Settings::default();
+        Settings { folder: folder.unwrap_or(usual.folder.clone()), ..usual }
+    });
+    log::write("запись запущена");
+    engine::run(settings)
 }

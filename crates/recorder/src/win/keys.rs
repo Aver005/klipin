@@ -1,0 +1,178 @@
+//! Клавиша сохранения. Слушаем ввод рядом с игрой, а не вместо неё: клавиша по-прежнему
+//! печатает и работает в игре. Сверяем по месту на клавиатуре, поэтому NumLock не мешает.
+
+use std::sync::OnceLock;
+
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MapVirtualKeyW, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT,
+    RIM_TYPEKEYBOARD,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, HWND_MESSAGE, MSG, RI_KEY_BREAK, RI_KEY_E0,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WNDCLASSW,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Key {
+    modifiers: Vec<VIRTUAL_KEY>,
+    scan: u16,
+    extended: bool,
+}
+
+/// Цифры на Numpad по месту на клавиатуре, от нуля до девяти.
+const NUMPAD: [u16; 10] = [0x52, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49];
+
+impl Key {
+    /// `Numpad5`, `F8`, `Ctrl+Shift+S`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut modifiers = Vec::new();
+        let mut place = None;
+        for part in text.split('+').map(|p| p.trim().to_lowercase()) {
+            match part.as_str() {
+                "ctrl" => modifiers.push(VK_CONTROL),
+                "alt" => modifiers.push(VK_MENU),
+                "shift" => modifiers.push(VK_SHIFT),
+                key => place = Some(place_of(key).ok_or_else(|| format!("не знаю клавишу «{part}»"))?),
+            }
+        }
+        let (scan, extended) = place.ok_or_else(|| format!("в «{text}» нет клавиши"))?;
+        Ok(Self { modifiers, scan, extended })
+    }
+
+    fn held_modifiers(&self) -> bool {
+        self.modifiers.iter().all(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0)
+    }
+}
+
+fn place_of(key: &str) -> Option<(u16, bool)> {
+    if let Some(digit) = key.strip_prefix("numpad") {
+        return NUMPAD.get(digit.parse::<usize>().ok()?).map(|&scan| (scan, false));
+    }
+    // Те же места, что на Numpad, но с пометкой «дополнительная».
+    let above_arrows = match key {
+        "insert" => Some(0x52),
+        "end" => Some(0x4f),
+        "pagedown" => Some(0x51),
+        "home" => Some(0x47),
+        "pageup" => Some(0x49),
+        _ => None,
+    };
+    if let Some(scan) = above_arrows {
+        return Some((scan, true));
+    }
+    let mut letters = key.chars();
+    let virtual_key = match (letters.next()?, letters.as_str()) {
+        (c, "") if c.is_ascii_alphanumeric() => c.to_ascii_uppercase() as u32,
+        ('f', number) => 0x6f + number.parse::<u32>().ok().filter(|n| (1..=24).contains(n))?,
+        _ => return None,
+    };
+    let scan = unsafe { MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC) };
+    (scan != 0).then_some((scan as u16, false))
+}
+
+struct Listener {
+    key: Key,
+    pressed: Box<dyn Fn() + Send + Sync>,
+}
+
+static LISTENER: OnceLock<Listener> = OnceLock::new();
+
+/// Зовёт `pressed` на каждое нажатие. Удержание считается одним.
+pub fn listen(key: Key, pressed: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
+    LISTENER.set(Listener { key, pressed: Box::new(pressed) }).map_err(|_| "клавиши уже слушаются")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ready = open_window().map_err(|e| e.message());
+        let ok = ready.is_ok();
+        let _ = tx.send(ready);
+        let mut message = MSG::default();
+        while ok && unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+            unsafe { DispatchMessageW(&message) };
+        }
+    });
+    rx.recv().map_err(|e| e.to_string())?
+}
+
+fn open_window() -> windows::core::Result<()> {
+    const KEYBOARD: RAWINPUTDEVICE =
+        RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: HWND(std::ptr::null_mut()) };
+    unsafe {
+        let class = WNDCLASSW { lpfnWndProc: Some(on_message), lpszClassName: w!("KlipinKeys"), ..Default::default() };
+        RegisterClassW(&class);
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("KlipinKeys"),
+            w!("Klipin"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )?;
+        let device = RAWINPUTDEVICE { hwndTarget: window, ..KEYBOARD };
+        RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+    }
+}
+
+extern "system" fn on_message(window: HWND, message: u32, wide: WPARAM, long: LPARAM) -> LRESULT {
+    if message == WM_INPUT {
+        on_input(HRAWINPUT(long.0 as *mut _));
+    }
+    unsafe { DefWindowProcW(window, message, wide, long) }
+}
+
+fn on_input(handle: HRAWINPUT) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DOWN: AtomicBool = AtomicBool::new(false);
+
+    let mut input = RAWINPUT::default();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let header = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let read = unsafe { GetRawInputData(handle, RID_INPUT, Some((&raw mut input).cast()), &mut size, header) };
+    let Some(listener) = LISTENER.get() else { return };
+    if read == u32::MAX || input.header.dwType != RIM_TYPEKEYBOARD.0 {
+        return;
+    }
+    // SAFETY: тип проверен строкой выше.
+    let keyboard = unsafe { input.data.keyboard };
+    let flags = keyboard.Flags as u32;
+    if keyboard.MakeCode != listener.key.scan || (flags & RI_KEY_E0 != 0) != listener.key.extended {
+        return;
+    }
+    let down = flags & RI_KEY_BREAK == 0;
+    if down && !DOWN.swap(true, Ordering::Relaxed) && listener.key.held_modifiers() {
+        (listener.pressed)();
+    } else if !down {
+        DOWN.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_found_by_place() {
+        let numpad = Key::parse("Numpad5").unwrap();
+        assert_eq!((numpad.scan, numpad.extended), (0x4c, false));
+        assert_eq!(Key::parse("F8").unwrap().scan, 0x42);
+        assert!(Key::parse("Insert").unwrap().extended);
+        assert_eq!(Key::parse("Ctrl + Shift + s").unwrap().modifiers, [VK_CONTROL, VK_SHIFT]);
+    }
+
+    #[test]
+    fn mistakes_are_explained() {
+        assert!(Key::parse("Numpad12").is_err());
+        assert!(Key::parse("Ctrl").unwrap_err().contains("нет клавиши"));
+        assert!(Key::parse("пробел").is_err());
+    }
+}

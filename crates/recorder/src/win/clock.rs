@@ -28,3 +28,12 @@ pub fn now() -> i64 {
     }
     qpc_to_ticks(q)
 }
+
+/// Дата и время на часах компа. Разделители: внутри даты, между датой и временем, внутри времени.
+pub fn local_time(date: &str, middle: &str, time: &str) -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}{date}{:02}{date}{:02}{middle}{:02}{time}{:02}{time}{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}

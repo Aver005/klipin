@@ -107,7 +107,12 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
     }
     unsafe {
         let inst = GetModuleHandleW(None).unwrap();
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: w!("klipin-game"), ..Default::default() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: inst.into(),
+            lpszClassName: w!("klipin-game"),
+            ..Default::default()
+        };
         RegisterClassW(&wc);
         let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let hwnd = CreateWindowExW(
@@ -239,7 +244,10 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
             let _ = swap.SetFullscreenState(false, None);
         }
         if !bad.is_empty() {
-            eprintln!("Present results other than S_OK: {:?}", bad.iter().map(|(k, v)| (format!("0x{:08x}", *k as u32), v)).collect::<Vec<_>>());
+            eprintln!(
+                "Present results other than S_OK: {:?}",
+                bad.iter().map(|(k, v)| (format!("0x{:08x}", *k as u32), v)).collect::<Vec<_>>()
+            );
         }
         let _ = DestroyWindow(hwnd);
     }

@@ -6,7 +6,7 @@
 //! The SDK's structures are large, versioned and mostly reserved space, with unions and bitfields.
 //! Rather than mirror them field by field, each one is a zeroed, 8-byte aligned buffer of the SDK's
 //! size, and klipin writes the fields it uses at their offsets. The sizes, offsets and bit positions
-//! below were printed from `nvEncodeAPI.h` 13.1 by `scripts/nvenc_layout.c`.
+//! below were printed from `nvEncodeAPI.h` 13.1.
 //!
 //! Encoding is asynchronous: every picture goes into a slot (its input surface and its output
 //! buffer), the driver signals the slot's event when the picture is done, and a thread of its own
@@ -21,8 +21,47 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-use super::encoder::{Encoded, RateControl, Settings};
-use crate::mp4::VideoCodec;
+use crate::log;
+
+/// B-кадры между опорными. Вместе с B-ссылками дают файл заметно меньше при том же качестве.
+const B_FRAMES: u32 = 2;
+
+/// Что кодировать. Битрейт кодировщик выбирает сам по нужному качеству.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub size: (u32, u32),
+    pub fps: u32,
+    /// Уровень качества NVENC: меньше число — лучше картинка и больше файл.
+    pub quality: u8,
+    pub max_bitrate: u32,
+    /// Кадров между опорными.
+    pub gop: u32,
+    pub input: InputFormat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputFormat {
+    Nv12,
+    Bgra,
+}
+
+impl InputFormat {
+    fn code(self) -> u32 {
+        match self {
+            InputFormat::Nv12 => 0x1,
+            InputFormat::Bgra => 0x0100_0000,
+        }
+    }
+}
+
+/// Сжатый кадр. `dts` — порядок декодирования: с B-кадрами он не совпадает с показом.
+#[derive(Clone, Debug)]
+pub struct Encoded {
+    pub data: Vec<u8>,
+    pub pts: i64,
+    pub dts: i64,
+    pub key: bool,
+}
 
 const API_VERSION: u32 = 13 | 1 << 24;
 
@@ -30,7 +69,7 @@ const fn struct_version(v: u32) -> u32 {
     API_VERSION | v << 16 | 0x7 << 28
 }
 
-/// Structure sizes, versions and field offsets from `scripts/nvenc_layout.c`.
+/// Structure sizes, versions and field offsets from `nvEncodeAPI.h` 13.1.
 mod layout {
     use super::struct_version;
 
@@ -58,25 +97,18 @@ mod layout {
 
     pub const RC_VER: u32 = struct_version(1);
     pub const RC_MODE: usize = 4;
-    pub const RC_CONST_QP: usize = 8;
     pub const RC_AVG: usize = 20;
     pub const RC_MAX: usize = 24;
     pub const RC_VBV_SIZE: usize = 28;
     pub const RC_VBV_DELAY: usize = 32;
+    pub const RC_FLAGS: usize = 36;
+    pub const RC_TARGET_QUALITY: usize = 88;
     pub const RC_MULTIPASS: usize = 100;
 
-    pub const H264_REPEAT_SPSPPS: (usize, u32) = (1, 4);
-    pub const H264_IDR_PERIOD: usize = 8;
-    pub const H264_VUI: usize = 72;
     pub const HEVC_REPEAT_SPSPPS: (usize, u32) = (16, 7);
     pub const HEVC_IDR_PERIOD: usize = 20;
     pub const HEVC_VUI: usize = 64;
-    pub const AV1_REPEAT_SEQ_HDR: (usize, u32) = (16, 5);
-    pub const AV1_IDR_PERIOD: usize = 20;
-    pub const AV1_COLOR_PRIMARIES: usize = 68;
-    pub const AV1_TRANSFER: usize = 72;
-    pub const AV1_MATRIX: usize = 76;
-    pub const AV1_COLOR_RANGE: usize = 80;
+    pub const HEVC_B_REF: usize = 180;
 
     pub const VUI_SIGNAL_TYPE_PRESENT: usize = 8;
     pub const VUI_VIDEO_FORMAT: usize = 12;
@@ -151,28 +183,25 @@ mod layout {
 }
 use layout::*;
 
-const BUFFER_FORMAT_NV12: u32 = 0x1;
 const PIC_FLAG_FORCEIDR: u32 = 0x2;
 const PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
+const PIC_FLAG_EOS: u32 = 0x8;
+/// Кадр принят, но ждёт следующих: так бывает с B-кадрами, это не ошибка.
+const NEED_MORE_INPUT: i32 = 17;
+const RC_FLAG_SPATIAL_AQ: u32 = 1 << 3;
+const B_REF_MIDDLE: u32 = 2;
 const PIC_STRUCT_FRAME: u32 = 0x1;
 const PIC_TYPE_I: u32 = 2;
 const PIC_TYPE_IDR: u32 = 3;
-const RC_CONSTQP: u32 = 0;
 const RC_VBR: u32 = 1;
-const RC_CBR: u32 = 2;
 const TUNING_HIGH_QUALITY: u32 = 1;
 const DEVICE_DIRECTX: u32 = 0;
 const RESOURCE_DIRECTX: u32 = 0;
 const USAGE_INPUT_IMAGE: u32 = 0;
 
-const CODEC_H264: GUID = GUID::from_values(0x6bc82762, 0x4e63, 0x4ca4, [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf]);
 const CODEC_HEVC: GUID = GUID::from_values(0x790cdc88, 0x4522, 0x4d7b, [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03]);
-const CODEC_AV1: GUID = GUID::from_values(0x0a352289, 0x0aa7, 0x4759, [0x86, 0x2d, 0x5d, 0x15, 0xcd, 0x16, 0xd2, 0x54]);
-const PROFILE_H264_HIGH: GUID = GUID::from_values(0xe7cbc309, 0x4f7a, 0x4b89, [0xaf, 0x2a, 0xd5, 0x37, 0xc9, 0x2b, 0xe3, 0x10]);
 const PROFILE_HEVC_MAIN: GUID = GUID::from_values(0xb514c39a, 0xb55b, 0x40fa, [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec]);
-const PROFILE_AV1_MAIN: GUID = GUID::from_values(0x5f2a39f5, 0xf14e, 0x4f95, [0x9a, 0x9e, 0xb7, 0x6d, 0x56, 0x8f, 0xcf, 0x97]);
-/// P4, the middle of NVENC's seven speed/quality presets, which ShadowPlay also uses.
-const PRESET_P4: GUID = GUID::from_values(0x90a7b826, 0xdf06, 0x4862, [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81]);
+const PRESET_P5: GUID = GUID::from_values(0x21c6e6b4, 0x297a, 0x4cba, [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3]);
 
 /// A zeroed, 8-byte aligned SDK structure with its version in the first word.
 struct Blob(Vec<u64>);
@@ -316,14 +345,6 @@ fn load() -> Result<Api, String> {
     }
 }
 
-/// The colour matrix of the NV12 frames (always limited range, BT.709 primaries and transfer),
-/// written into the bitstream so players convert back with the same one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Matrix {
-    Bt709,
-    Bt601,
-}
-
 /// An open encoder and its slots, shared by the submitting side and the output thread; the last
 /// one to let go closes the session.
 struct Session {
@@ -356,6 +377,21 @@ impl Session {
     }
 }
 
+impl Session {
+    fn add_event(&mut self) -> Result<HANDLE, String> {
+        let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| format!("event: {}", e.message()))?;
+        let mut p = Blob::new(EVENT_SIZE, EVENT_VER);
+        p.ptr(EVENT_HANDLE, event.0);
+        let r = unsafe { (self.api.register_event)(self.enc, p.as_mut_ptr()) };
+        if r != 0 {
+            let _ = unsafe { CloseHandle(event) };
+            return Err(self.error("registering an event", r));
+        }
+        self.events.push(event);
+        Ok(event)
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
@@ -380,7 +416,10 @@ impl Drop for Session {
 struct Pending {
     slot: usize,
     mapped: usize,
+    pts: i64,
 }
+
+type Output = Box<dyn FnMut(Encoded) -> bool + Send>;
 
 /// The submitting side of an encoder: take a free slot, fill its surface, encode it.
 pub struct Nvenc {
@@ -390,6 +429,7 @@ pub struct Nvenc {
     pending: Option<SyncSender<Pending>>,
     size: (u32, u32),
     frame: u32,
+    flush_event: HANDLE,
     output: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -397,15 +437,10 @@ pub struct Nvenc {
 unsafe impl Send for Nvenc {}
 
 impl Nvenc {
-    /// Opens an encoder on `device` (a Direct3D 9 or 11 device) for NV12 `surfaces` of the
-    /// output size; slot `i` encodes `surfaces[i]`. Pictures come out on `out` in order.
-    pub fn new(
-        device: *mut c_void,
-        surfaces: &[*mut c_void],
-        s: &Settings,
-        matrix: Matrix,
-        out: Sender<Encoded>,
-    ) -> Result<Nvenc, String> {
+    /// Opens an encoder on `device` (a Direct3D 9 or 11 device) for `surfaces` of the output
+    /// size; slot `i` encodes `surfaces[i]`. Pictures go to `out` in decoding order; it returns
+    /// false when nobody needs them any more.
+    pub fn new(device: *mut c_void, surfaces: &[*mut c_void], s: &Settings, out: Output) -> Result<Nvenc, String> {
         let api = load()?;
         let mut enc: Enc = std::ptr::null_mut();
         let mut open = Blob::new(OPEN_SESSION_SIZE, OPEN_SESSION_VER);
@@ -417,14 +452,14 @@ impl Nvenc {
             return Err(format!("NVENC: opening a session failed ({r})"));
         }
         let mut session = Session { api, enc, registered: Vec::new(), bitstreams: Vec::new(), events: Vec::new() };
-        configure(&session, s, matrix)?;
+        configure(&session, s)?;
         for &surface in surfaces {
             let mut p = Blob::new(REGISTER_SIZE, REGISTER_VER);
             p.u32(REGISTER_TYPE, RESOURCE_DIRECTX);
-            p.u32(REGISTER_WIDTH, s.width);
-            p.u32(REGISTER_HEIGHT, s.height);
+            p.u32(REGISTER_WIDTH, s.size.0);
+            p.u32(REGISTER_HEIGHT, s.size.1);
             p.ptr(REGISTER_RESOURCE, surface);
-            p.u32(REGISTER_FORMAT, BUFFER_FORMAT_NV12);
+            p.u32(REGISTER_FORMAT, s.input.code());
             p.u32(REGISTER_USAGE, USAGE_INPUT_IMAGE);
             let r = unsafe { (api.register)(enc, p.as_mut_ptr()) };
             if r != 0 {
@@ -439,15 +474,9 @@ impl Nvenc {
             }
             session.bitstreams.push(b.get_ptr(BITSTREAM_BUFFER));
 
-            let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| format!("event: {}", e.message()))?;
-            session.events.push(event);
-            let mut p = Blob::new(EVENT_SIZE, EVENT_VER);
-            p.ptr(EVENT_HANDLE, event.0);
-            let r = unsafe { (api.register_event)(enc, p.as_mut_ptr()) };
-            if r != 0 {
-                return Err(session.error("registering an event", r));
-            }
+            session.add_event()?;
         }
+        let flush_event = session.add_event()?;
         let session = Arc::new(session);
         let (free_tx, free) = mpsc::channel();
         for i in 0..surfaces.len() {
@@ -458,7 +487,7 @@ impl Nvenc {
             let (session, free_tx) = (session.clone(), free_tx.clone());
             std::thread::spawn(move || drain(&session, pending_rx, free_tx, out))
         };
-        Ok(Nvenc { session, free, free_tx, pending: Some(pending_tx), size: (s.width, s.height), frame: 0, output: Some(output) })
+        Ok(Nvenc { session, free, free_tx, pending: Some(pending_tx), size: s.size, frame: 0, flush_event, output: Some(output) })
     }
 
     /// A slot whose surface may be written, waiting up to `timeout` for the encoder to finish one.
@@ -497,7 +526,7 @@ impl Nvenc {
         p.u32(PIC_STRUCT, PIC_STRUCT_FRAME);
         self.frame = self.frame.wrapping_add(1);
         let r = unsafe { (s.api.encode)(s.enc, p.as_mut_ptr()) };
-        if r != 0 {
+        if r != 0 && r != NEED_MORE_INPUT {
             unsafe { (s.api.unmap)(s.enc, mapped) };
             self.release(slot);
             return Err(s.error("encoding", r));
@@ -505,13 +534,18 @@ impl Nvenc {
         self.pending
             .as_ref()
             .unwrap()
-            .send(Pending { slot, mapped: mapped as usize })
+            .send(Pending { slot, mapped: mapped as usize, pts })
             .map_err(|_| "NVENC output thread ended".to_string())
     }
 }
 
 impl Drop for Nvenc {
     fn drop(&mut self) {
+        // Конец потока: кодировщик отдаёт кадры, которые ждали соседей.
+        let mut end = Blob::new(PIC_SIZE, PIC_VER);
+        end.u32(PIC_FLAGS, PIC_FLAG_EOS);
+        end.ptr(PIC_EVENT, self.flush_event.0);
+        unsafe { (self.session.api.encode)(self.session.enc, end.as_mut_ptr()) };
         // The output thread finishes the pictures in flight and ends; the session closes after.
         drop(self.pending.take());
         if let Some(t) = self.output.take() {
@@ -522,10 +556,10 @@ impl Drop for Nvenc {
 
 /// The output thread: waits for each picture in submission order, copies its bitstream out and
 /// frees its slot.
-fn drain(s: &Session, pending: Receiver<Pending>, free: Sender<usize>, out: Sender<Encoded>) {
+fn drain(s: &Session, pending: Receiver<Pending>, free: Sender<usize>, mut out: Output) {
     while let Ok(p) = pending.recv() {
         if unsafe { WaitForSingleObject(s.events[p.slot], 2000) } != WAIT_OBJECT_0 {
-            eprintln!("klipin: NVENC did not finish a picture in 2 s");
+            log::write("NVENC не закончил кадр за 2 секунды");
         }
         let mut l = Blob::new(LOCK_SIZE, LOCK_VER);
         l.ptr(LOCK_BITSTREAM, s.bitstreams[p.slot]);
@@ -536,109 +570,70 @@ fn drain(s: &Session, pending: Receiver<Pending>, free: Sender<usize>, out: Send
             let pts = l.get_u64(LOCK_TIMESTAMP) as i64;
             let kind = l.get_u32(LOCK_PICTURE_TYPE);
             unsafe { (s.api.unlock)(s.enc, s.bitstreams[p.slot]) };
-            Some(Encoded { data, pts, key: kind == PIC_TYPE_IDR || kind == PIC_TYPE_I })
+            Some(Encoded { data, pts, dts: p.pts, key: kind == PIC_TYPE_IDR || kind == PIC_TYPE_I })
         } else {
-            eprintln!("klipin: {}", s.error("reading a picture", r));
+            log::write(&s.error("reading a picture", r));
             None
         };
         unsafe { (s.api.unmap)(s.enc, p.mapped as *mut c_void) };
         let _ = free.send(p.slot);
         if let Some(e) = encoded {
-            if out.send(e).is_err() {
+            if !out(e) {
                 break;
             }
         }
     }
 }
 
-/// Initializes the encoder from preset P4 with klipin's settings on top.
-fn configure(s: &Session, set: &Settings, matrix: Matrix) -> Result<(), String> {
-    let (codec, profile) = match set.codec {
-        VideoCodec::H264 => (CODEC_H264, PROFILE_H264_HIGH),
-        VideoCodec::Hevc => (CODEC_HEVC, PROFILE_HEVC_MAIN),
-        VideoCodec::Av1 => (CODEC_AV1, PROFILE_AV1_MAIN),
-    };
+/// Собирает настройки кодировщика поверх готового пресета P5.
+fn configure(s: &Session, set: &Settings) -> Result<(), String> {
     let mut preset = Blob::new(PRESET_CONFIG_SIZE, PRESET_CONFIG_VER);
     preset.u32(PRESET_CONFIG_CFG, CONFIG_VER);
-    let r = unsafe { (s.api.preset_config)(s.enc, codec, PRESET_P4, TUNING_HIGH_QUALITY, preset.as_mut_ptr()) };
+    let r = unsafe { (s.api.preset_config)(s.enc, CODEC_HEVC, PRESET_P5, TUNING_HIGH_QUALITY, preset.as_mut_ptr()) };
     if r != 0 {
-        return Err(s.error("reading preset P4", r));
+        return Err(s.error("reading preset P5", r));
     }
     // The preset's NV_ENC_CONFIG, changed in place and passed to the initialization.
     let c = PRESET_CONFIG_CFG;
     preset.u32(c, CONFIG_VER);
-    preset.guid(c + CONFIG_PROFILE, &profile);
+    preset.guid(c + CONFIG_PROFILE, &PROFILE_HEVC_MAIN);
     preset.u32(c + CONFIG_GOP, set.gop);
-    // No B pictures, so pictures come out in the order they go in.
-    preset.u32(c + CONFIG_FRAME_INTERVAL_P, 1);
+    preset.u32(c + CONFIG_FRAME_INTERVAL_P, B_FRAMES + 1);
+
     let rc = c + CONFIG_RC;
     preset.u32(rc, RC_VER);
-    preset.u32(rc + RC_MULTIPASS, 0);
-    preset.u32(rc + RC_VBV_SIZE, 0);
+    preset.u32(rc + RC_MODE, RC_VBR);
+    // Средний битрейт ноль: держим качество, потолок только на совсем тяжёлые сцены.
+    preset.u32(rc + RC_AVG, 0);
+    preset.u32(rc + RC_MAX, set.max_bitrate);
+    preset.u32(rc + RC_VBV_SIZE, set.max_bitrate.saturating_mul(2));
     preset.u32(rc + RC_VBV_DELAY, 0);
-    match set.rate_control {
-        RateControl::Cbr => {
-            preset.u32(rc + RC_MODE, RC_CBR);
-            preset.u32(rc + RC_AVG, set.bitrate);
-            preset.u32(rc + RC_MAX, set.bitrate);
-        }
-        RateControl::Vbr => {
-            preset.u32(rc + RC_MODE, RC_VBR);
-            preset.u32(rc + RC_AVG, set.bitrate);
-            preset.u32(rc + RC_MAX, set.bitrate / 2 * 3);
-        }
-        RateControl::Quality(q) => {
-            // 0 to 100 onto the codec's quantizer range (best at 100), as a constant QP.
-            let top = if set.codec == VideoCodec::Av1 { 255.0 } else { 51.0 };
-            let qp = (top * (0.9 - 0.8 * q.min(100) as f64 / 100.0)).round() as u32;
-            preset.u32(rc + RC_MODE, RC_CONSTQP);
-            for i in 0..3 {
-                preset.u32(rc + RC_CONST_QP + 4 * i, qp);
-            }
-        }
-    }
-    let cc = c + CONFIG_CODEC;
-    let (primaries, transfer, coefficients) = match matrix {
-        Matrix::Bt709 => (1, 1, 1),
-        Matrix::Bt601 => (1, 1, 6),
-    };
-    let vui = |p: &mut Blob, at: usize| {
-        p.u32(at + VUI_SIGNAL_TYPE_PRESENT, 1);
-        p.u32(at + VUI_VIDEO_FORMAT, 5);
-        p.u32(at + VUI_FULL_RANGE, 0);
-        p.u32(at + VUI_COLOUR_PRESENT, 1);
-        p.u32(at + VUI_PRIMARIES, primaries);
-        p.u32(at + VUI_TRANSFER, transfer);
-        p.u32(at + VUI_MATRIX, coefficients);
-    };
-    match set.codec {
-        VideoCodec::H264 => {
-            preset.set_bit(cc + H264_REPEAT_SPSPPS.0, H264_REPEAT_SPSPPS.1);
-            preset.u32(cc + H264_IDR_PERIOD, set.gop);
-            vui(&mut preset, cc + H264_VUI);
-        }
-        VideoCodec::Hevc => {
-            preset.set_bit(cc + HEVC_REPEAT_SPSPPS.0, HEVC_REPEAT_SPSPPS.1);
-            preset.u32(cc + HEVC_IDR_PERIOD, set.gop);
-            vui(&mut preset, cc + HEVC_VUI);
-        }
-        VideoCodec::Av1 => {
-            preset.set_bit(cc + AV1_REPEAT_SEQ_HDR.0, AV1_REPEAT_SEQ_HDR.1);
-            preset.u32(cc + AV1_IDR_PERIOD, set.gop);
-            preset.u32(cc + AV1_COLOR_PRIMARIES, primaries);
-            preset.u32(cc + AV1_TRANSFER, transfer);
-            preset.u32(cc + AV1_MATRIX, coefficients);
-            preset.u32(cc + AV1_COLOR_RANGE, 0);
-        }
-    }
+    preset.u32(rc + RC_FLAGS, RC_FLAG_SPATIAL_AQ);
+    preset.bytes()[rc + RC_TARGET_QUALITY] = set.quality;
+    preset.u32(rc + RC_MULTIPASS, 0);
 
+    let cc = c + CONFIG_CODEC;
+    preset.set_bit(cc + HEVC_REPEAT_SPSPPS.0, HEVC_REPEAT_SPSPPS.1);
+    preset.u32(cc + HEVC_IDR_PERIOD, set.gop);
+    preset.u32(cc + HEVC_B_REF, B_REF_MIDDLE);
+    // Цвета: основа и передача BT.709, матрица BT.601 — так экран переводит сам драйвер.
+    let vui = cc + HEVC_VUI;
+    preset.u32(vui + VUI_SIGNAL_TYPE_PRESENT, 1);
+    preset.u32(vui + VUI_VIDEO_FORMAT, 5);
+    preset.u32(vui + VUI_FULL_RANGE, 0);
+    preset.u32(vui + VUI_COLOUR_PRESENT, 1);
+    preset.u32(vui + VUI_PRIMARIES, 1);
+    preset.u32(vui + VUI_TRANSFER, 1);
+    preset.u32(vui + VUI_MATRIX, 6);
+
+    let (width, height) = set.size;
     let mut init = Blob::new(INIT_SIZE, INIT_VER);
-    init.guid(INIT_ENCODE_GUID, &codec);
-    init.guid(INIT_PRESET_GUID, &PRESET_P4);
-    init.u32(INIT_WIDTH, set.width);
-    init.u32(INIT_HEIGHT, set.height);
-    init.u32(INIT_DAR_WIDTH, set.width);
-    init.u32(INIT_DAR_HEIGHT, set.height);
+    init.guid(INIT_ENCODE_GUID, &CODEC_HEVC);
+    init.guid(INIT_PRESET_GUID, &PRESET_P5);
+    init.u32(INIT_WIDTH, width);
+    init.u32(INIT_HEIGHT, height);
+    init.u32(INIT_DAR_WIDTH, width);
+    init.u32(INIT_DAR_HEIGHT, height);
     init.u32(INIT_FPS_NUM, set.fps);
     init.u32(INIT_FPS_DEN, 1);
     init.u32(INIT_ASYNC, 1);
@@ -646,8 +641,8 @@ fn configure(s: &Session, set: &Settings, matrix: Matrix) -> Result<(), String> 
     // SAFETY: the config lives in `preset`, which outlives the call.
     let cfg = unsafe { (preset.as_mut_ptr() as *mut u8).add(PRESET_CONFIG_CFG) };
     init.ptr(INIT_CONFIG, cfg as *const c_void);
-    init.u32(INIT_MAX_WIDTH, set.width);
-    init.u32(INIT_MAX_HEIGHT, set.height);
+    init.u32(INIT_MAX_WIDTH, width);
+    init.u32(INIT_MAX_HEIGHT, height);
     init.u32(INIT_TUNING, TUNING_HIGH_QUALITY);
     let r = unsafe { (s.api.initialize)(s.enc, init.as_mut_ptr()) };
     if r != 0 {

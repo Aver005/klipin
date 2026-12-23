@@ -2,7 +2,6 @@
 # Порядок «без, с, с, без» гасит нагрев и разгон кэша; первый прогон не считается.
 param(
   [string]$ConsoleLog,
-  [string[]]$Audio = @('default_output', 'default_input'),
   [switch]$NoLaunch,
   [int]$TimeoutMinutes = 40
 )
@@ -28,34 +27,38 @@ function Get-ConsoleLogs {
 }
 
 # CS2 держит файл открытым, поэтому читаем с общим доступом и с места, где остановились.
+# Место считаем в байтах: лог не весь в UTF-8, и счёт по буквам сбивается.
 function Read-NewText($path, $offsets) {
   if (-not (Test-Path $path)) { return '' }
   $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
   try {
     if ($offsets[$path] -gt $stream.Length) { $offsets[$path] = 0L }
     [void]$stream.Seek($offsets[$path], 'Begin')
-    $text = [IO.StreamReader]::new($stream).ReadToEnd()
-    $lastLine = $text.LastIndexOf("`n") + 1
-    $text = $text.Substring(0, $lastLine)
-    $offsets[$path] += [Text.Encoding]::UTF8.GetByteCount($text)
-    return $text
+    $memory = [IO.MemoryStream]::new()
+    $stream.CopyTo($memory)
+    $bytes = $memory.ToArray()
+    $length = [Array]::LastIndexOf($bytes, [byte]10) + 1
+    $offsets[$path] += $length
+    return [Text.Encoding]::UTF8.GetString($bytes, 0, $length)
   } finally { $stream.Dispose() }
 }
 
-function Start-Recorder($log) {
-  $sources = $Audio | ForEach-Object { '-a', $_ }
-  $options = @('-w', 'screen', '-f', '60', '-k', 'hevc', '-r', '300', '-v', 'yes', '-capture', 'nvfbc') + $sources
-  $process = Start-Process $klipin -ArgumentList $options -WindowStyle Hidden -PassThru -RedirectStandardError $log
+# Своя папка настроек: замер не трогает клипы и настройки владельца.
+function Start-Recorder {
+  $env:KLIPIN_HOME = $out
+  $process = Start-Process $klipin -PassThru
   [void]$process.Handle
-  Start-Sleep 2
-  if ($process.HasExited) { throw "Запись не запустилась: $(Get-Content $log -Raw)" }
-  $process
+  Start-Sleep 3
+  $record = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($process.Id)"
+  if (-not $record) { throw "Запись не запустилась, смотри $out\klipin.log" }
+  Get-Process -Id $record.ProcessId
 }
 
-function Stop-Recorder($process) {
-  if (-not $process -or $process.HasExited) { return }
+function Stop-Recorder {
+  if (-not (Get-Process klipin -ErrorAction SilentlyContinue)) { return }
   & $klipin stop
-  if (-not $process.WaitForExit(5000)) { $process.Kill() }
+  Start-Sleep 2
+  Get-Process klipin -ErrorAction SilentlyContinue | Stop-Process -Force
 }
 
 function Get-Mean($rows, $name, $field) {
@@ -69,6 +72,10 @@ if (Get-Process nvsphelper64 -ErrorAction SilentlyContinue) {
 if (-not $NoLaunch -and (Get-Process cs2 -ErrorAction SilentlyContinue)) {
   throw 'CS2 уже запущена. Закрой её: замер запустит игру сам.'
 }
+
+# Установленный Клипин на время замера останавливаем и потом возвращаем.
+$installed = (Get-Process klipin -ErrorAction SilentlyContinue | Select-Object -First 1).Path
+if ($installed) { Stop-Recorder }
 
 $logs = @(Get-ConsoleLogs)
 $offsets = @{}
@@ -85,10 +92,10 @@ try {
   for ($i = 0; $i -lt $runs.Count; $i++) {
     $run = $runs[$i]
     if ($run.Record -and -not $recorder) {
-      $recorder = Start-Recorder (Join-Path $out 'recorder.log')
+      $recorder = Start-Recorder
       [Console]::Beep(660, 150); [Console]::Beep(880, 200)
     } elseif (-not $run.Record -and $recorder) {
-      Stop-Recorder $recorder; $recorder = $null
+      Stop-Recorder; $recorder = $null
       [Console]::Beep(440, 300)
     }
     Write-Host "`n[$($i + 1) из $($runs.Count)] $($run.Name). Запусти карту CS2 FPS BENCHMARK и дождись конца."
@@ -96,7 +103,7 @@ try {
     $result = $null
     while (-not $result) {
       if ((Get-Date) -gt $deadline) { throw 'Долго нет результата, замер остановлен.' }
-      if ($recorder -and $recorder.HasExited) { throw 'Запись остановилась посреди замера, смотри recorder.log.' }
+      if ($recorder -and $recorder.HasExited) { throw 'Запись остановилась посреди замера, смотри klipin.log.' }
       Start-Sleep 1
       foreach ($log in $logs) {
         $found = [regex]::Matches((Read-NewText $log $offsets), 'FPS:\s*Avg=([\d.]+),\s*P1=([\d.]+)')
@@ -115,7 +122,11 @@ try {
     Write-Host "    средний FPS $($row.Avg), в худшие моменты $($row.P1)"
     [Console]::Beep(990, 120)
   }
-} finally { Stop-Recorder $recorder }
+} finally {
+  Stop-Recorder
+  Remove-Item Env:KLIPIN_HOME -ErrorAction SilentlyContinue
+  if ($installed) { Start-Process $installed }
+}
 
 Write-Host "`nИтог:"
 foreach ($field in 'Avg', 'P1') {

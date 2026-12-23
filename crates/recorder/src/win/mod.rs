@@ -1,13 +1,20 @@
-//! The Windows parts: GPU device, capture, conversion, hardware encoding, audio capture.
+//! Всё, что говорит с Windows и драйвером.
 
+pub mod aac_encoder;
 pub mod audio;
-pub mod capture;
 pub mod clock;
 pub mod control;
-pub mod convert;
 pub mod d3d;
+pub mod desktop;
 pub mod dpi;
-pub mod encoder;
+pub mod engine;
+pub mod guard;
+pub mod keys;
 pub mod nvenc;
 pub mod nvfbc;
-pub mod recorder;
+pub mod processes;
+pub mod scene;
+pub mod screens;
+pub mod sounds;
+pub mod system;
+pub mod video;
