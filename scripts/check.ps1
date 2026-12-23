@@ -44,10 +44,14 @@ function Stop-Klipin($run) {
 function Get-RecordId { (Get-CimInstance Win32_Process -Filter "Name='klipin.exe'" | Where-Object CommandLine -match 'record').ProcessId }
 function Get-Clips($run) { @(Get-ChildItem "$($run.Folder)\clips" -Recurse -Filter *.mp4) }
 
+# Насколько тон громче соседних частот: так музыка на компе не путает проверку.
 # Начало клипа пропускаем: новую программу Клипин замечает за 3 секунды.
-function Get-ToneLevel($file, $track) {
-  $out = ffmpeg -hide_banner -nostats -ss 4 -t 3 -i $file -map "0:a:$track" -af 'bandpass=f=3000:width_type=h:w=20,volumedetect' -f null NUL 2>&1
-  [double]([regex]::Match(($out -join ' '), 'max_volume: (-?[\d.]+)').Groups[1].Value)
+function Get-TonePeak($file, $track) {
+  $levels = 3000, 2850, 3150 | ForEach-Object {
+    $out = ffmpeg -hide_banner -nostats -ss 4 -t 3 -i $file -map "0:a:$track" -af "bandpass=f=${_}:width_type=h:w=20,volumedetect" -f null NUL 2>&1
+    [double]([regex]::Match(($out -join ' '), 'max_volume: (-?[\d.]+)').Groups[1].Value)
+  }
+  $levels[0] - [math]::Max($levels[1], $levels[2])
 }
 
 function Test-Clip($file) {
@@ -75,8 +79,8 @@ try {
   Assert ($clips.Count -eq 1) 'по клавише появился один клип'
   if ($clips) {
     Test-Clip $clips[0].FullName
-    $voice = Get-ToneLevel $clips[0].FullName 2; $game = Get-ToneLevel $clips[0].FullName 0
-    Assert ($voice -gt $game + 15) "голос только на своей дорожке ($voice дБ против $game дБ)"
+    $voice = Get-TonePeak $clips[0].FullName 2; $game = Get-TonePeak $clips[0].FullName 0
+    Assert ($voice -gt 10 -and $game -lt 6) "голос только на своей дорожке (выделяется на $voice дБ, в игре на $game дБ)"
   }
   $before = Get-RecordId
   Stop-Process -Id $before -Force
