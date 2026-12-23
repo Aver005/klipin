@@ -72,18 +72,20 @@ export function Clips({ settings, onChange, onAct, onChooseFolder }: SectionProp
             })
           }
         />
-        <Hint>Столько сохранится, если рядом не было ни меток, ни убийств.</Hint>
+        <Hint>
+          Столько сохранится, если рядом не было ни меток, ни убийств, ни громких моментов.
+        </Hint>
       </Section>
-      <Section title="Предел с убийствами">
+      <Section title="Предел для растянутого">
         <Choice
-          label="Предел с убийствами"
+          label="Предел для растянутого"
           options={LONGEST.filter((option) => option.value >= clipSeconds)}
           value={longestClipSeconds}
           onChange={(value) => onChange({ longestClipSeconds: value })}
         />
         <Hint>
-          Если убийства в CS2 шли цепочкой, клип растянется, но не дальше. На метки предел не
-          действует.
+          Если убийства или громкие моменты шли цепочкой, клип растянется, но не дальше. На твои
+          метки предел не действует.
         </Hint>
       </Section>
     </>

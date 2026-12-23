@@ -22,6 +22,8 @@ export interface Settings {
   forgetMinutes: number;
   draftDays: number;
   cs2Kills: boolean;
+  /** 0 — нет, 1 — реже, 2 — обычно, 3 — чаще. */
+  loudMarks: number;
   draftKills: number;
   gameFps: number;
   desktopFps: number;

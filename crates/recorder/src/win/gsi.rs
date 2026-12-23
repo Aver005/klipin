@@ -5,9 +5,11 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use super::system;
+use super::{clock, system};
 use crate::cs2::{self, Kill, Watcher};
 use crate::log;
 
@@ -17,7 +19,8 @@ const MAX_BODY: usize = 256 * 1024;
 const PATIENCE: Duration = Duration::from_millis(500);
 
 /// Кладёт файл в игру и слушает её. Игра прочитает файл при следующем запуске.
-pub fn listen(home: &Path, on_kill: impl Fn(Kill) + Send + 'static) -> io::Result<()> {
+/// `heard` получает время каждого её сообщения.
+pub fn listen(home: &Path, heard: Arc<AtomicI64>, on_kill: impl Fn(Kill) + Send + 'static) -> io::Result<()> {
     let token = token(&home.join("cs2-token"))?;
     let config = cs2::config(&token);
     let folders = config_folders();
@@ -38,7 +41,9 @@ pub fn listen(home: &Path, on_kill: impl Fn(Kill) + Send + 'static) -> io::Resul
     std::thread::spawn(move || {
         let mut watcher = Watcher::new(token);
         for stream in listener.incoming().flatten() {
-            if let Some(kill) = receive(stream).ok().and_then(|body| watcher.read(&body)) {
+            let Ok(body) = receive(stream) else { continue };
+            heard.store(clock::now(), Ordering::Relaxed);
+            if let Some(kill) = watcher.read(&body) {
                 on_kill(kill);
             }
         }

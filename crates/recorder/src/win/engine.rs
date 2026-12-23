@@ -2,8 +2,9 @@
 //! чтобы запись не умерла молча.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::audio::{AudioCapture, AudioEvent, Track};
@@ -24,6 +25,7 @@ use crate::clip::{self, AudioFormat, Moment, Naming};
 use crate::cs2::Kill;
 use crate::history::{Clip, History, Limits, VideoFormat, VideoPacket, SECOND};
 use crate::log;
+use crate::loud::{self, Loudness, Voice, Zeal};
 use crate::marks::{self, Marks, Streak};
 use crate::nal;
 use crate::settings::Settings;
@@ -44,6 +46,9 @@ const HUNG: Duration = Duration::from_secs(30);
 const SETTLE: Duration = Duration::from_millis(400);
 /// Цикл столько не крутился: комп спал, старые отсчёты времени не считаются.
 const SLEPT: Duration = Duration::from_secs(5);
+/// CS2 шлёт сообщения не реже раза в полминуты.
+const CS2_TALKS: i64 = 60 * SECOND;
+const REMEMBER_LOUDNESS: Duration = Duration::from_secs(300);
 const REPORT_PLAYING: Duration = Duration::from_secs(60);
 const REPORT_IDLE: Duration = Duration::from_secs(600);
 /// Нажал второй раз сразу после первого: новый клип был бы пустышкой.
@@ -101,15 +106,16 @@ pub fn run(settings: Settings, home: &Path) -> Result<Finish, String> {
     keys::set(buttons(&settings, &tx));
     keys::listen()?;
     sounds::configure(&settings, home);
+    let cs2_heard = Arc::new(AtomicI64::new(i64::MIN));
     if settings.cs2_kills {
         let kills = tx.clone();
-        if let Err(e) = gsi::listen(home, move |kill| drop(kills.send(Message::Kill(clock::now(), kill)))) {
+        if let Err(e) = gsi::listen(home, cs2_heard.clone(), move |kill| drop(kills.send(Message::Kill(clock::now(), kill)))) {
             log::write(&format!("убийства из CS2 не слышу: {e}"));
         }
     } else if let Err(why) = gsi::remove_config() {
         log::write(&format!("файл в CS2 не убрался: {why}"));
     }
-    let mut engine = Engine::new(home.into(), settings, tx);
+    let mut engine = Engine::new(home.into(), settings, cs2_heard, tx);
     let finish = engine.run(&rx).unwrap_or_else(|why| {
         // Выходим сразу: поток, зависший в драйвере, не дождался бы никто, даже сторож.
         log::write(&why);
@@ -187,6 +193,10 @@ struct Engine {
     saved_until: i64,
     marks: Marks,
     rules: marks::Rules,
+    loudness: Loudness,
+    loudness_saved: Instant,
+    /// Когда CS2 последний раз говорила с нами.
+    cs2_heard: Arc<AtomicI64>,
     streak: Option<Streak>,
     /// Когда серия уйдёт в черновики, если она того стоит.
     streak_due: Option<Instant>,
@@ -196,7 +206,7 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(home: PathBuf, settings: Settings, tx: Sender<Message>) -> Self {
+    fn new(home: PathBuf, settings: Settings, cs2_heard: Arc<AtomicI64>, tx: Sender<Message>) -> Self {
         // Первую дорожку плееры играют сами, поэтому впереди звук игры.
         let tracks = vec![Track::Rest(settings.voice_app.clone()), Track::Microphone, Track::Voice(settings.voice_app.clone())];
         let audio = tracks.iter().enumerate().map(|(i, track)| {
@@ -221,7 +231,6 @@ impl Engine {
             scene: Scene::watch(Rules { games: settings.games.clone(), not_games: settings.not_games.clone() }),
             history: History::new(tracks.len(), limits),
             writer: start_writer(&tracks, tx.clone()),
-            tracks,
             params: Default::default(),
             size: (0, 0),
             source: "",
@@ -235,6 +244,13 @@ impl Engine {
             saved_until: i64::MIN,
             marks: Marks::default(),
             rules: rules(&settings),
+            loudness: Loudness::new(
+                tracks.iter().map(|t| (t.title(), t.voice())),
+                std::fs::read(loud::memory_path(&home)).ok().as_deref(),
+            ),
+            loudness_saved: Instant::now(),
+            tracks,
+            cs2_heard,
             streak: None,
             streak_due: None,
             writing: 0,
@@ -275,6 +291,9 @@ impl Engine {
                 self.save();
             }
             self.keep_forgotten();
+            if self.loudness_saved.elapsed() > REMEMBER_LOUDNESS {
+                self.save_loudness();
+            }
             let playing = self.scene.is_playing();
             let step = if playing { 1 } else { self.settings.game_fps / self.settings.desktop_fps };
             self.video.control.step.store(step.max(1), Ordering::Relaxed);
@@ -313,6 +332,7 @@ impl Engine {
                 Message::Command(_) | Message::Kill(..) => {}
             }
         }
+        self.save_loudness();
         self.save();
         self.draft_marked("останавливаюсь");
         self.draft_streak();
@@ -466,6 +486,7 @@ impl Engine {
     fn on_audio(&mut self, track: usize, event: AudioEvent) {
         match event {
             AudioEvent::Packet(packet) => self.history.push_audio(track, packet),
+            AudioEvent::Level(at, power) => self.on_level(track, at, power),
             AudioEvent::Trouble(why) => {
                 let text = format!("{}: {why}", self.tracks[track].title());
                 self.raise(Trouble::Audio(track), &text);
@@ -475,6 +496,28 @@ impl Engine {
                     log::write(&format!("{}: звук вернулся", self.tracks[track].title()));
                 }
             }
+        }
+    }
+
+    /// Слушаем только игру на переднем плане: музыка и ролики на столе моментами не считаются.
+    fn on_level(&mut self, track: usize, at: i64, power: f32) {
+        let Some(game) = self.scene.current() else { return };
+        let zeal = Zeal::from(self.settings.loud_marks);
+        let Some(loud_at) = self.loudness.hear(track, &game, at, power, zeal) else { return };
+        // CS2 сама говорит об убийствах, её стрельба ничего не добавит.
+        let is_game = self.tracks[track].voice() == Voice::Game;
+        if is_game && clock::now() - self.cs2_heard.load(Ordering::Relaxed).max(0) < CS2_TALKS {
+            return;
+        }
+        log::write(&format!("громко: {}", self.tracks[track].title()));
+        self.marks.add_auto(loud_at, &self.rules);
+    }
+
+    fn save_loudness(&mut self) {
+        self.loudness_saved = Instant::now();
+        let Some(memory) = self.loudness.take_memory() else { return };
+        if let Err(e) = std::fs::write(loud::memory_path(&self.home), memory) {
+            log::write(&format!("привычная громкость не записалась: {e}"));
         }
     }
 

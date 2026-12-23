@@ -1,4 +1,5 @@
 import { commands } from "@/shared/api";
+import { Choice } from "@/shared/ui/choice";
 import { Hint } from "@/shared/ui/hint";
 import { Section } from "@/shared/ui/section";
 import { Stepper } from "@/shared/ui/stepper";
@@ -6,6 +7,13 @@ import { Switch } from "@/shared/ui/switch";
 import { TextButton } from "@/shared/ui/text-button";
 
 import type { SectionProps } from "./types";
+
+const ZEAL = [
+  { value: 0, label: "Не ставить" },
+  { value: 1, label: "Реже" },
+  { value: 2, label: "Обычно" },
+  { value: 3, label: "Чаще" },
+];
 
 export function Marks({ settings, onChange, onAct }: SectionProps) {
   return (
@@ -27,6 +35,18 @@ export function Marks({ settings, onChange, onAct }: SectionProps) {
         checked={settings.cs2Kills}
         onChange={(cs2Kills) => onChange({ cs2Kills })}
       />
+      <Section title="Громкие моменты">
+        <Choice
+          label="Громкие моменты"
+          options={ZEAL}
+          value={settings.loudMarks}
+          onChange={(loudMarks) => onChange({ loudMarks })}
+        />
+        <Hint>
+          Крик в микрофон, вопли друзей или взрыв растягивают клип, как убийства в CS2. Первые
+          минуты в новой игре Клипин просто слушает, что для неё обычно.
+        </Hint>
+      </Section>
       <Section
         title="Черновики"
         action={

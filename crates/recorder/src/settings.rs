@@ -44,6 +44,8 @@ pub struct Settings {
     pub draft_days: u32,
     /// Узнавать об убийствах от CS2.
     pub cs2_kills: bool,
+    /// Метки по громкости: 0 — нет, 1 — реже, 2 — обычно, 3 — чаще.
+    pub loud_marks: u8,
     /// Столько убийств за раунд попадает в черновики само.
     pub draft_kills: usize,
     pub game_fps: u32,
@@ -102,6 +104,7 @@ impl Default for Settings {
             forget_minutes: 30,
             draft_days: 7,
             cs2_kills: true,
+            loud_marks: 2,
             draft_kills: 4,
             game_fps: 60,
             desktop_fps: 30,
@@ -171,6 +174,7 @@ impl Settings {
         self.forget_minutes = self.forget_minutes.clamp(1, 240);
         self.draft_days = self.draft_days.max(1);
         self.draft_kills = self.draft_kills.max(2);
+        self.loud_marks = self.loud_marks.min(3);
         self.max_memory_mb = self.max_memory_mb.clamp(200, 16_000);
         self
     }

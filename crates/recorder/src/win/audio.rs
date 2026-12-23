@@ -17,6 +17,7 @@ use windows::Win32::System::Variant::{VARENUM, VT_BLOB};
 use super::aac_encoder::AacEncoder;
 use super::{clock, processes};
 use crate::history::{AudioPacket, SECOND};
+use crate::loud::{self, Voice};
 use crate::sound::{MonoMix, Timeline, RATE};
 
 /// Как часто проверяем, не сменился ли источник.
@@ -42,6 +43,14 @@ impl Track {
             Track::Microphone => "Микрофон".into(),
             Track::Voice(exe) => exe.trim_end_matches(".exe").into(),
             Track::Rest(_) => "Игра и система".into(),
+        }
+    }
+
+    pub fn voice(&self) -> Voice {
+        if matches!(self, Track::Rest(_)) {
+            Voice::Game
+        } else {
+            Voice::Person
         }
     }
 
@@ -82,6 +91,8 @@ enum Source {
 
 pub enum AudioEvent {
     Packet(AudioPacket),
+    /// Громкость кусочка дорожки: время и мощность.
+    Level(i64, f32),
     Trouble(String),
     Fine,
 }
@@ -333,6 +344,7 @@ impl<S: Fn(AudioEvent) -> bool> Recorder<S> {
 
     fn flush(&mut self) -> Result<()> {
         while let Some((at, block)) = self.timeline.take_block() {
+            (self.send)(AudioEvent::Level(at, loud::power(&block)));
             self.encoder.encode(&block, at, |packet| {
                 (self.send)(AudioEvent::Packet(packet));
             })?;
