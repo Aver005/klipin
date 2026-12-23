@@ -23,6 +23,13 @@ pub fn path_for(folder: &Path, game: &str, time: &str, part: Option<usize>) -> P
     folder.join(&game).join(format!("{game} {time}{part}.mp4"))
 }
 
+/// То же имя, но не занятое: второе нажатие в ту же секунду не затрёт первый клип.
+pub fn free_path(folder: &Path, game: &str, time: &str, part: Option<usize>) -> PathBuf {
+    let wanted = path_for(folder, game, time, part);
+    let numbered = (part.unwrap_or(1) + 1..).map(|n| path_for(folder, game, time, Some(n)));
+    std::iter::once(wanted).chain(numbered).find(|path| !path.exists()).unwrap_or_default()
+}
+
 fn safe_name(name: &str) -> String {
     let kept: String = name.chars().filter(|c| !c.is_control() && !r#"<>:"/\|?*®™©"#.contains(*c)).take(80).collect();
     let trimmed = kept.trim().trim_end_matches('.').trim_end();
@@ -102,6 +109,18 @@ mod tests {
         assert_eq!(path, Path::new("E:/Videos/Tom The Game/Tom The Game 2026.12.24 - 01.22.33.mp4"));
         assert_eq!(safe_name(" .. "), "Desktop");
         assert_eq!(safe_name("Игра."), "Игра");
+    }
+
+    #[test]
+    fn a_taken_name_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = free_path(dir.path(), "A", "t", None);
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::write(&first, "1").unwrap();
+        let second = free_path(dir.path(), "A", "t", None);
+        assert!(second.ends_with("A/A t (2).mp4"));
+        fs::write(&second, "2").unwrap();
+        assert!(free_path(dir.path(), "A", "t", Some(2)).ends_with("A/A t (3).mp4"));
     }
 
     #[test]

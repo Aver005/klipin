@@ -6,7 +6,7 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS};
+use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, TerminateProcess, ABOVE_NORMAL_PRIORITY_CLASS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -39,6 +39,14 @@ pub fn shadowplay_folder() -> Option<String> {
     check(status).ok()?;
     let end = buffer.iter().position(|&c| c == 0)?;
     Some(String::from_utf16_lossy(&buffer[..end])).filter(|path| !path.is_empty())
+}
+
+/// Выйти немедленно. Обычный выход ждёт библиотеку драйвера, а она могла и зависнуть.
+pub fn die(code: u32) -> ! {
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), code);
+    }
+    std::process::abort()
 }
 
 /// Чуть выше игры: наших дел мало, но ждать очереди к процессору они не могут.

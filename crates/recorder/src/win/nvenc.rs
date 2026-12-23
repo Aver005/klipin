@@ -13,6 +13,7 @@
 //! waits on those events in order, a kernel wait rather than polling, and hands the bitstream on.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 
@@ -188,6 +189,8 @@ const PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
 const PIC_FLAG_EOS: u32 = 0x8;
 /// Кадр принят, но ждёт следующих: так бывает с B-кадрами, это не ошибка.
 const NEED_MORE_INPUT: i32 = 17;
+/// Занятая игрой видеокарта может задержать кадр, но не настолько.
+const FRAME_TIMEOUT_MS: u32 = 10_000;
 const RC_FLAG_SPATIAL_AQ: u32 = 1 << 3;
 const B_REF_MIDDLE: u32 = 2;
 const PIC_STRUCT_FRAME: u32 = 0x1;
@@ -430,6 +433,8 @@ pub struct Nvenc {
     size: (u32, u32),
     frame: u32,
     flush_event: HANDLE,
+    /// Кадр пропал: на него опираются соседние, продолжать этот отрезок нельзя.
+    broken: Arc<AtomicBool>,
     output: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -483,11 +488,22 @@ impl Nvenc {
             let _ = free_tx.send(i);
         }
         let (pending_tx, pending_rx) = mpsc::sync_channel::<Pending>(surfaces.len());
+        let broken = Arc::new(AtomicBool::new(false));
         let output = {
-            let (session, free_tx) = (session.clone(), free_tx.clone());
-            std::thread::spawn(move || drain(&session, pending_rx, free_tx, out))
+            let (session, free_tx, broken) = (session.clone(), free_tx.clone(), broken.clone());
+            std::thread::spawn(move || drain(&session, pending_rx, free_tx, &broken, out))
         };
-        Ok(Nvenc { session, free, free_tx, pending: Some(pending_tx), size: s.size, frame: 0, flush_event, output: Some(output) })
+        Ok(Nvenc {
+            session,
+            free,
+            free_tx,
+            pending: Some(pending_tx),
+            size: s.size,
+            frame: 0,
+            flush_event,
+            broken,
+            output: Some(output),
+        })
     }
 
     /// A slot whose surface may be written, waiting up to `timeout` for the encoder to finish one.
@@ -531,6 +547,9 @@ impl Nvenc {
             self.release(slot);
             return Err(s.error("encoding", r));
         }
+        if self.broken.load(Ordering::Relaxed) {
+            return Err("кодировщик потерял кадр, начинаю заново".into());
+        }
         self.pending
             .as_ref()
             .unwrap()
@@ -545,7 +564,10 @@ impl Drop for Nvenc {
         let mut end = Blob::new(PIC_SIZE, PIC_VER);
         end.u32(PIC_FLAGS, PIC_FLAG_EOS);
         end.ptr(PIC_EVENT, self.flush_event.0);
-        unsafe { (self.session.api.encode)(self.session.enc, end.as_mut_ptr()) };
+        let r = unsafe { (self.session.api.encode)(self.session.enc, end.as_mut_ptr()) };
+        if r != 0 {
+            log::write(&self.session.error("finishing the stream", r));
+        }
         // The output thread finishes the pictures in flight and ends; the session closes after.
         drop(self.pending.take());
         if let Some(t) = self.output.take() {
@@ -556,10 +578,19 @@ impl Drop for Nvenc {
 
 /// The output thread: waits for each picture in submission order, copies its bitstream out and
 /// frees its slot.
-fn drain(s: &Session, pending: Receiver<Pending>, free: Sender<usize>, mut out: Output) {
+fn drain(s: &Session, pending: Receiver<Pending>, free: Sender<usize>, broken: &AtomicBool, mut out: Output) {
     while let Ok(p) = pending.recv() {
-        if unsafe { WaitForSingleObject(s.events[p.slot], 2000) } != WAIT_OBJECT_0 {
-            log::write("NVENC не закончил кадр за 2 секунды");
+        // После потерянного кадра остальные бесполезны: только освобождаем места.
+        if broken.load(Ordering::Relaxed) {
+            unsafe { (s.api.unmap)(s.enc, p.mapped as *mut c_void) };
+            let _ = free.send(p.slot);
+            continue;
+        }
+        if unsafe { WaitForSingleObject(s.events[p.slot], FRAME_TIMEOUT_MS) } != WAIT_OBJECT_0 {
+            log::write("NVENC не закончил кадр вовремя");
+            broken.store(true, Ordering::Relaxed);
+            let _ = free.send(p.slot);
+            continue;
         }
         let mut l = Blob::new(LOCK_SIZE, LOCK_VER);
         l.ptr(LOCK_BITSTREAM, s.bitstreams[p.slot]);
@@ -573,6 +604,7 @@ fn drain(s: &Session, pending: Receiver<Pending>, free: Sender<usize>, mut out: 
             Some(Encoded { data, pts, dts: p.pts, key: kind == PIC_TYPE_IDR || kind == PIC_TYPE_I })
         } else {
             log::write(&s.error("reading a picture", r));
+            broken.store(true, Ordering::Relaxed);
             None
         };
         unsafe { (s.api.unmap)(s.enc, p.mapped as *mut c_void) };

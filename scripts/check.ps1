@@ -99,7 +99,10 @@ try {
   $clips = Get-Clips $run
   Assert ($clips.Count -eq 1) 'клип появился'
   if ($clips) { Test-Clip $clips[0].FullName }
+  Send-SaveKey
+  Start-Sleep -Milliseconds 100
   Stop-Klipin $run
+  Assert ((Get-Clips $run).Count -eq 2) 'остановка сразу после клавиши не съела клип'
   Get-Content "$($run.Folder)\klipin.log" | ForEach-Object { "        $_" }
 } finally {
   Remove-Item Env:KLIPIN_HOME -ErrorAction SilentlyContinue

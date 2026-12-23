@@ -22,6 +22,11 @@ use crate::log;
 use crate::nal;
 use crate::settings::Settings;
 
+const USUAL_KEY: &str = "Numpad5";
+/// Столько даём на запись последних клипов и закрытие драйвера при остановке.
+const LAST_CALL: Duration = Duration::from_secs(20);
+/// Картинка вернулась, если кадры идут подряд столько. Один кадр между сбоями не считается.
+const STEADY: Duration = Duration::from_secs(3);
 const NO_FRAMES: Duration = Duration::from_secs(3);
 /// Поток видео завис в драйвере: выходим, сторож поднимет запись заново.
 const HUNG: Duration = Duration::from_secs(30);
@@ -52,9 +57,24 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let commands = tx.clone();
     control::listen(move |command| commands.send(Message::Command(command)).is_ok()).map_err(|e| e.message())?;
     let presses = tx.clone();
-    let key = Key::parse(&settings.save_key)?;
+    // Опечатка в клавише не повод остаться без записи.
+    let key = Key::parse(&settings.save_key).or_else(|why| {
+        log::write(&format!("{why}, беру {USUAL_KEY}"));
+        Key::parse(USUAL_KEY)
+    })?;
     keys::listen(key, move || drop(presses.send(Message::Command(Command::Save))))?;
-    Engine::new(settings, tx).run(&rx)
+    let mut engine = Engine::new(settings, tx);
+    if let Err(why) = engine.run(&rx) {
+        // Выходим сразу: поток, зависший в драйвере, не дождался бы никто, даже сторож.
+        log::write(&why);
+        system::die(1);
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(LAST_CALL);
+        system::die(0);
+    });
+    engine.finish_writing(&rx);
+    Ok(())
 }
 
 struct Engine {
@@ -73,8 +93,11 @@ struct Engine {
     last_event: Instant,
     last_turn: Instant,
     alerts: Alerts,
+    steady_since: Option<Instant>,
     pressed: Option<(Instant, i64)>,
     writer: Sender<Job>,
+    /// Клипы, которые ещё пишутся на диск.
+    writing: usize,
 }
 
 impl Engine {
@@ -108,11 +131,13 @@ impl Engine {
             last_event: Instant::now(),
             last_turn: Instant::now(),
             alerts: Alerts::default(),
+            steady_since: None,
             pressed: None,
+            writing: 0,
         }
     }
 
-    fn run(mut self, rx: &Receiver<Message>) -> Result<(), String> {
+    fn run(&mut self, rx: &Receiver<Message>) -> Result<(), String> {
         let mut report = Report::new();
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -125,7 +150,7 @@ impl Engine {
                 }
                 Ok(Message::Video(event)) => self.on_video(event),
                 Ok(Message::Audio(track, event)) => self.on_audio(track, event),
-                Ok(Message::Written(result)) => on_written(result),
+                Ok(Message::Written(result)) => self.on_written(result),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err("потоки записи остановились".into()),
             }
@@ -136,7 +161,33 @@ impl Engine {
             let step = if playing { 1 } else { self.settings.game_fps / self.settings.desktop_fps };
             self.video.control.step.store(step.max(1), Ordering::Relaxed);
             self.check_health()?;
-            report.tick(playing, &self);
+            report.tick(playing, self);
+        }
+    }
+
+    /// Остановка не должна съесть клип, который только что попросили.
+    fn finish_writing(&mut self, rx: &Receiver<Message>) {
+        self.save();
+        while self.writing > 0 {
+            match rx.recv() {
+                Ok(Message::Written(result)) => self.on_written(result),
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn on_written(&mut self, result: Result<PathBuf, String>) {
+        self.writing -= 1;
+        match result {
+            Ok(path) => {
+                log::write(&format!("клип сохранён: {}", path.display()));
+                sounds::play(Sound::Saved);
+            }
+            Err(why) => {
+                log::write(&format!("беда. клип не сохранился: {why}"));
+                sounds::play(Sound::Alarm);
+            }
         }
     }
 
@@ -150,25 +201,32 @@ impl Engine {
                 self.begun = false;
             }
             VideoEvent::Frame(frame) => {
-                self.last_frame = Instant::now();
-                if self.alerts.clear(Trouble::Video) {
-                    log::write("картинка вернулась");
+                if self.on_frame(frame) {
+                    self.last_frame = Instant::now();
+                    let since = *self.steady_since.get_or_insert(self.last_frame);
+                    if since.elapsed() >= STEADY && self.alerts.clear(Trouble::Video) {
+                        log::write("картинка вернулась");
+                    }
                 }
-                self.on_frame(frame);
             }
-            VideoEvent::Lost(why) => self.raise(Trouble::Video, &why),
+            VideoEvent::Lost(why) => {
+                self.steady_since = None;
+                self.raise(Trouble::Video, &why);
+            }
         }
     }
 
-    fn on_frame(&mut self, frame: Encoded) {
+    /// `true` — кадр лёг в память.
+    fn on_frame(&mut self, frame: Encoded) -> bool {
         let sample = nal::to_sample(nal::Codec::Hevc, &frame.data, &mut self.params);
         let key = frame.key || sample.keyframe;
         if !self.begun {
-            let Some(config) = nal::hvcc(&self.params).filter(|_| key) else { return };
+            let Some(config) = nal::hvcc(&self.params).filter(|_| key) else { return false };
             self.history.begin(VideoFormat { size: self.size, config });
             self.begun = true;
         }
         self.history.push_video(VideoPacket { pts: frame.pts, dts: frame.dts, key, data: sample.data.into() });
+        true
     }
 
     fn on_audio(&mut self, track: usize, event: AudioEvent) {
@@ -223,20 +281,10 @@ impl Engine {
         }
         let game = self.scene.game_since(from).unwrap_or_else(|| "Desktop".into());
         let time = clock::local_time(".", " - ", ".");
-        if self.writer.send(Job { clips, game, time }).is_err() {
-            sounds::play(Sound::Alarm);
-        }
-    }
-}
-
-fn on_written(result: Result<PathBuf, String>) {
-    match result {
-        Ok(path) => {
-            log::write(&format!("клип сохранён: {}", path.display()));
-            sounds::play(Sound::Saved);
-        }
-        Err(why) => {
-            log::write(&format!("беда. клип не сохранился: {why}"));
+        let count = clips.len();
+        if self.writer.send(Job { clips, game, time }).is_ok() {
+            self.writing += count;
+        } else {
             sounds::play(Sound::Alarm);
         }
     }
@@ -274,7 +322,7 @@ fn write_anywhere(
 ) -> Result<PathBuf, String> {
     let mut errors = Vec::new();
     for folder in folders {
-        let path = clip::path_for(folder, &job.game, &job.time, part);
+        let path = clip::free_path(folder, &job.game, &job.time, part);
         match clip::write(&path, clip, formats) {
             Ok(_) => return Ok(path),
             Err(e) => errors.push(format!("{}: {e}", path.display())),

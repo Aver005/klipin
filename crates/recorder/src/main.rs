@@ -50,7 +50,7 @@ fn record(home: PathBuf) -> Result<(), String> {
     // Поток упал — падаем целиком: сторож поднимет, а полуживая запись хуже никакой.
     std::panic::set_hook(Box::new(|info| {
         log::write(&format!("сбой: {info}"));
-        std::process::exit(101);
+        system::die(101);
     }));
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     if !control::claim("record").map_err(|e| e.message())? {

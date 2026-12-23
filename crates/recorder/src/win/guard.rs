@@ -27,7 +27,9 @@ pub fn run() -> Result<(), String> {
     loop {
         let started = Instant::now();
         let mut child = Command::new(&exe).arg("record").spawn().map_err(|e| format!("запись не запустилась: {e}"))?;
-        job.adopt(&child)?;
+        if let Err(why) = job.adopt(&child) {
+            log::write(&format!("запись не закроется сама вместе со сторожем: {why}"));
+        }
         let status = child.wait().map_err(|e| e.to_string())?;
         if status.success() {
             return Ok(());

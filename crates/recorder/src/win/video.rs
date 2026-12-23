@@ -22,6 +22,8 @@ use crate::log;
 pub const POOL: usize = 8;
 /// Секунд между опорными кадрами. С такой точностью начинается клип.
 const GOP_SECONDS: u32 = 2;
+/// Кадров не было столько: комп спал. Продолжать отрезок нельзя, в клип попала бы дыра.
+const HOLE_SECONDS: i64 = 3;
 const MAX_BITRATE: u32 = 80_000_000;
 const RETRY: Duration = Duration::from_millis(300);
 /// На запасном захвате время от времени пробуем вернуться к драйверу.
@@ -162,7 +164,11 @@ fn record(
     while !control.stop.load(Ordering::Relaxed) {
         let step = control.step.load(Ordering::Relaxed).max(1) as i64;
         let now = wait_for(&screen.output, grid.due(step), grid.frame());
+        let before = grid.last;
         let index = grid.take(now);
+        if before >= 0 && index - before > HOLE_SECONDS * options.fps as i64 {
+            return Err("кадры прерывались, начинаю новый отрезок".into());
+        }
         if try_driver.is_some_and(|at| now >= at) {
             if DriverGrabber::open(&screen).is_ok() {
                 return Err("драйвер снова пускает, перехожу на него".into());

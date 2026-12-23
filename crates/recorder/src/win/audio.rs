@@ -266,6 +266,10 @@ impl<S: Fn(AudioEvent) -> bool> Recorder<S> {
             if let Err(e) = self.record(stop) {
                 (self.send)(AudioEvent::Trouble(e.message()));
                 self.wait(stop, REOPEN);
+                // Сломаться мог и сам кодировщик, а после ошибки он не оживает.
+                if let Ok(fresh) = AacEncoder::new(self.track.channels(), self.track.bytes_per_second()) {
+                    self.encoder = fresh;
+                }
             }
         }
     }
