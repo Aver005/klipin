@@ -1,6 +1,7 @@
 {
   "name": "klipin",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "workspaces": ["apps/window"],
   "scripts": {

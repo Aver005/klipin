@@ -13,7 +13,7 @@ use super::clock;
 use super::d3d::raise_gpu_priority;
 use super::desktop::DesktopGrabber;
 use super::nvenc::{Encoded, InputFormat, Nvenc, Settings};
-use super::nvfbc::DriverGrabber;
+use super::nvfbc::{DriverGrabber, HAS_KEY};
 use super::screens::Screen;
 use crate::history::SECOND;
 use crate::log;
@@ -160,7 +160,7 @@ fn record(
     }
 
     let mut grid = Grid::new(options.fps, clock::now());
-    let scout = (grabber.is_spare() && options.driver).then(|| Scout::send(options.screen));
+    let scout = (grabber.is_spare() && options.driver && HAS_KEY).then(|| Scout::send(options.screen));
     while !control.stop.load(Ordering::Relaxed) {
         let step = control.step.load(Ordering::Relaxed).max(1) as i64;
         let now = wait_for(&screen.output, grid.due(step), grid.frame());

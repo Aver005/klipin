@@ -19,3 +19,6 @@ await Bun.write(
 );
 
 await $`bun run tauri build --config src-tauri/installer/bundle.json`.cwd(app);
+
+if (await Bun.file(`${root}/secrets/nvfbc.key`).exists())
+  console.log("В этой сборке лежит ключ NvFBC: она для себя, раздавать её нельзя.");

@@ -2,6 +2,10 @@ target/
 *.log
 .env
 
+# Ключ драйвера, см. secrets/README.md
+/secrets/*
+!/secrets/README.md
+
 # Записи и замеры
 *.mp4
 /probe/

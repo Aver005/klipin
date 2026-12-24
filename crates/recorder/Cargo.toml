@@ -3,7 +3,7 @@ name = "klipin-recorder"
 version = "0.3.0"
 edition = "2021"
 description = "Теневая запись экрана и звука для Windows: кадр из драйвера NVIDIA сразу в кодировщик."
-license-file = "LICENSE-rbuf"
+license = "MIT"
 
 [lib]
 name = "klipin_recorder"

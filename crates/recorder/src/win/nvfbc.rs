@@ -25,8 +25,11 @@ const fn struct_version(size: usize, ver: u32) -> u32 {
     size as u32 | ver << 16 | DLL_VERSION << 24
 }
 
-/// The GeForce private-data key (see the module comment).
-const KEY: [u32; 4] = [0, 0, 0, 0];
+/// Ключ, без которого драйвер на GeForce отказывает. Подставляет `build.rs`, в репозитории его нет.
+const KEY: Option<[u32; 4]> = include!(concat!(env!("OUT_DIR"), "/nvfbc_key.rs"));
+
+/// Собрана ли программа с ключом. Без него драйвер незачем и спрашивать.
+pub const HAS_KEY: bool = KEY.is_some();
 
 /// `NVFBC_TO_DX9_VID`: capture into the caller's Direct3D 9 surfaces.
 const INTERFACE_DX9: u32 = 0x2003;
@@ -248,6 +251,7 @@ impl Session {
     }
 
     fn open(device: &IDirect3DDevice9Ex, targets: &[IDirect3DSurface9]) -> Result<Self, String> {
+        let key = KEY.ok_or("сборка без ключа NvFBC")?;
         // SAFETY: структуры из целых и указателей, нули для них — начальное состояние.
         let (mut p, mut setup): (CreateParams, Dx9SetupParams) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
         let create: CreateEx = unsafe {
@@ -257,8 +261,8 @@ impl Session {
         p.version = struct_version(std::mem::size_of::<CreateParams>(), 2);
         p.interface_type = INTERFACE_DX9;
         p.device = device.as_raw();
-        p.private_data = KEY.as_ptr().cast();
-        p.private_data_size = std::mem::size_of_val(&KEY) as u32;
+        p.private_data = key.as_ptr().cast();
+        p.private_data_size = std::mem::size_of_val(&key) as u32;
         let r = unsafe { create(&mut p) };
         if r != 0 || p.object.is_null() {
             return Err(describe(r));
