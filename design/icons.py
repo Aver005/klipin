@@ -1,6 +1,6 @@
 """Рисует значки: капля-метка с «играть» внутри. Запуск: python design/icons.py"""
 
-from math import asin, cos, degrees, sin, pi
+from math import asin, cos, sin, pi
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
